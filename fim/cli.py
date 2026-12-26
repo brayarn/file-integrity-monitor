@@ -1,0 +1,170 @@
+"""Command-line interface.
+
+    python -m fim init FOLDER          take a trusted snapshot of FOLDER
+    python -m fim check                compare FOLDER against the snapshot
+    python -m fim update               accept the current state as the new trusted snapshot
+
+Exit codes (handy for scripts and scheduled jobs):
+    0  nothing changed
+    1  changes found
+    2  error, or the baseline failed its tamper check
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from . import __version__
+from .baseline import BaselineError, build, default_key_path, entries, load_key, load_or_create_key, load_verified, save
+from .compare import Report, compare
+from .scanner import scan
+
+DEFAULT_BASELINE = "fim-baseline.json"
+
+
+def plural(n: int, word: str) -> str:
+    return f"{n} {word}" if n == 1 else f"{n} {word}s"
+
+LABELS = {
+    "modified": "MODIFIED", "type": "TYPE CHANGED", "permissions": "PERMISSIONS",
+    "deleted": "DELETED", "added": "ADDED",
+}
+
+
+def _is_inside(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _print_report(report: Report, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps({
+            "clean": report.clean,
+            "checked": report.checked,
+            "changes": [{"kind": c.kind, "path": c.path, "detail": c.detail} for c in report.changes],
+        }, indent=2))
+        return
+    if report.clean:
+        print(f"OK: {'the' if report.checked == 1 else 'all'} {plural(report.checked, 'file')} "
+              f"{'matches' if report.checked == 1 else 'match'} the trusted baseline.")
+        return
+    for c in report.changes:
+        detail = f"  ({c.detail})" if c.detail else ""
+        print(f"{LABELS[c.kind]:<13} {c.path}{detail}")
+    summary = ", ".join(f"{report.count(k)} {k}" for k in LABELS if report.count(k))
+    print(f"\n{plural(len(report.changes), 'change')} ({summary}) in {plural(report.checked, 'file')}.")
+
+
+def cmd_init(args) -> int:
+    root = Path(args.folder).resolve()
+    if not root.is_dir():
+        print(f"{root} is not a folder.")
+        return 2
+    baseline_path = Path(args.baseline).resolve()
+    key_path = Path(args.key).expanduser() if args.key else default_key_path()
+    if _is_inside(key_path, root):
+        print(f"Refusing: the key {key_path} is inside the watched folder. Anyone who can change the files "
+              "could then re-sign the baseline. Keep the key somewhere else (see --key).")
+        return 2
+    if baseline_path.exists() and not args.force:
+        print(f"{baseline_path} already exists. Use 'fim update' to accept changes, or --force to start over.")
+        return 2
+    key, created = load_or_create_key(key_path)
+    files = scan(root, args.ignore, exclude_paths={baseline_path, baseline_path.with_name(baseline_path.name + ".tmp")})
+    save(build(root, files, args.ignore, key), baseline_path)
+    print(f"Trusted baseline of {plural(len(files), 'file')} saved to {baseline_path}, signed with the key at {key_path}.")
+    if created:
+        print("A new secret key was created. Keep it private and off the watched machine's shared folders.")
+    if _is_inside(baseline_path, root):
+        print("Note: the baseline is inside the watched folder. It's excluded from scans and protected by its "
+              "signature, but keeping it elsewhere (or on another machine) is even safer.")
+    return 0
+
+
+def _load(args):
+    key_path = Path(args.key).expanduser() if args.key else default_key_path()
+    baseline_path = Path(args.baseline).resolve()
+    data = load_verified(baseline_path, load_key(key_path))
+    root = Path(data["root"])
+    if not root.is_dir():
+        raise BaselineError(f"The watched folder {root} no longer exists.")
+    current = scan(root, data["ignore"], exclude_paths={baseline_path, baseline_path.with_name(baseline_path.name + ".tmp")})
+    return data, root, baseline_path, key_path, current
+
+
+def cmd_check(args) -> int:
+    try:
+        data, _, _, _, current = _load(args)
+    except BaselineError as exc:
+        print(exc)
+        return 2
+    report = compare(entries(data), current)
+    _print_report(report, args.json)
+    return 0 if report.clean else 1
+
+
+def cmd_update(args) -> int:
+    try:
+        data, root, baseline_path, key_path, current = _load(args)
+    except BaselineError as exc:
+        print(exc)
+        return 2
+    report = compare(entries(data), current)
+    if report.clean:
+        print("Nothing changed; the baseline is already up to date.")
+        return 0
+    _print_report(report, as_json=False)
+    if not args.yes:
+        answer = input("\nAccept ALL of these changes as the new trusted state? Type 'yes': ").strip().lower()
+        if answer != "yes":
+            print("Not updated.")
+            return 1
+    save(build(root, current, data["ignore"], load_key(key_path)), baseline_path)
+    print(f"Baseline updated and re-signed ({plural(len(current), 'file')}).")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
+    parser = argparse.ArgumentParser(prog="fim", description="File integrity monitor: detect unexpected file changes.")
+    parser.add_argument("--version", action="version", version=f"fim {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def common(p):
+        p.add_argument("-b", "--baseline", default=DEFAULT_BASELINE, help=f"baseline file (default: {DEFAULT_BASELINE})")
+        p.add_argument("--key", help="secret key file (default: your user config folder, or $FIM_KEY_FILE)")
+
+    p = sub.add_parser("init", help="take a trusted snapshot of a folder")
+    p.add_argument("folder")
+    p.add_argument("--ignore", action="append", default=[], metavar="PATTERN",
+                   help="skip matching files, e.g. '*.log' or 'cache/' (repeatable)")
+    p.add_argument("--force", action="store_true", help="overwrite an existing baseline")
+    common(p)
+    p.set_defaults(func=cmd_init)
+
+    p = sub.add_parser("check", help="compare the folder against the baseline")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    common(p)
+    p.set_defaults(func=cmd_check)
+
+    p = sub.add_parser("update", help="accept the current state as trusted")
+    p.add_argument("--yes", action="store_true", help="don't ask for confirmation")
+    common(p)
+    p.set_defaults(func=cmd_update)
+
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

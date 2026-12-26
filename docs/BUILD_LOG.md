@@ -1,0 +1,68 @@
+# Build log: File Integrity Monitor
+
+Step-by-step notes from building this project, written so you can follow along and build it yourself.
+
+## Step 1: Understand the problem
+
+When attackers get into a server, they change files: a backdoor in the web folder, a tweaked config, a script made
+"setuid" so it runs as root. File integrity monitoring catches this by comparing files against a trusted snapshot.
+
+The key building block is a **cryptographic hash** (SHA-256). Change even one byte of a file and its 64-character
+fingerprint changes completely, so comparing fingerprints is enough to spot any change.
+
+## Step 2: Scan a folder safely
+
+`fim/scanner.py` walks the folder and records, for each item: its type, SHA-256 hash, size and permission bits.
+
+Four decisions that matter for security:
+
+- **Hash in 1 MB chunks.** A 50 GB log file never fills memory
+- **Never follow symlinks.** Record the link and its target instead. Following links lets an attacker point the scan
+  at files outside the folder, or create a loop that never ends
+- **Only read regular files.** Opening a named pipe (FIFO) to read it would hang the scan forever
+- **Always hash the content.** It's tempting to skip files whose size and modified time haven't changed, but an
+  attacker can reset the modified time with `touch -r`. A test does exactly that and checks the change is still caught
+
+## Step 3: Compare
+
+`fim/compare.py` sorts every difference into **modified, type changed, permissions, deleted or added**, most
+serious first. Permission changes that attackers like are flagged as RISKY: setuid, setgid and world-writable.
+
+## Step 4: Protect the baseline (the important part)
+
+A baseline stored next to the files has an obvious weakness: whoever can change the files can change the baseline,
+and "approve" their own changes. So the baseline is **signed**:
+
+- A random 32-byte secret key is created once, **outside** the watched folder, readable only by its owner
+  (`0600` permissions, and `O_EXCL` so an existing file is never overwritten)
+- The baseline's contents are turned into one exact byte form (sorted JSON), and signed with **HMAC-SHA256**
+- On every check, the signature is recomputed and compared with `hmac.compare_digest`, which takes the same time
+  however many characters match, so timing can't leak how close a forged signature is
+
+Tests try six different ways to edit the baseline (hide a modification, hide a deletion, pre-approve a file, ignore
+everything, change the folder, strip the signature). Every one ends in a **TAMPER WARNING**.
+
+## Step 5: Command line
+
+- `fim init FOLDER`, `fim check`, `fim update`
+- Exit codes `0` / `1` / `2` (clean / changes / error or tamper) so scheduled jobs can react
+- `update` shows what changed and asks you to type `yes`, so nothing gets approved by accident
+- The baseline is written atomically (to a temporary file, then renamed), so a crash never leaves half a baseline
+
+## Step 6: Tests and CI
+
+32 tests, and CI on Python 3.10–3.14 across Linux, Windows and macOS from day one. (Project 1 taught me to support
+only Python versions that still get security updates.) The CI also runs an end-to-end demo: create a baseline,
+deface a file, expect exit code 1, tamper with the baseline, expect exit code 2.
+
+## What I learned
+
+- A hash tells you *that* something changed; a signature tells you whether you can trust the record of what it was
+- Attackers attack the monitoring too, so design for "what if they edit the baseline?" from the start
+- Shortcuts like "skip unchanged timestamps" are exactly what an attacker exploits
+
+## Screenshots to capture for the post
+
+- [ ] `fim check` catching a modified file, a deleted file, a new `backdoor.php` and a RISKY permission change
+- [ ] The TAMPER WARNING after editing the baseline by hand
+- [ ] The Actions tab with every job green

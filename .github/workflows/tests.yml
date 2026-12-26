@@ -1,0 +1,42 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read   # least privilege: this workflow only reads the code
+
+jobs:
+  test:
+    name: Python ${{ matrix.python }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        # Only Python versions that still get security updates
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        include:
+          - os: windows-latest
+            python: "3.14"
+          - os: macos-latest
+            python: "3.14"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install -r requirements-dev.txt
+      - run: python -m pytest -v
+      - name: End-to-end demo (catches a change, then a tampered baseline)
+        shell: bash
+        run: |
+          export FIM_KEY_FILE="$RUNNER_TEMP/fim-key"
+          mkdir -p "$RUNNER_TEMP/site" && echo "hello" > "$RUNNER_TEMP/site/index.html"
+          python -m fim init "$RUNNER_TEMP/site" -b "$RUNNER_TEMP/baseline.json"
+          python -m fim check -b "$RUNNER_TEMP/baseline.json"
+          echo "defaced" > "$RUNNER_TEMP/site/index.html"
+          python -m fim check -b "$RUNNER_TEMP/baseline.json" && exit 1 || test $? -eq 1
+          python -c "import json,sys; p=sys.argv[1]; d=json.load(open(p)); d['files']['index.html']['sha256']='0'*64; json.dump(d,open(p,'w'))" "$RUNNER_TEMP/baseline.json"
+          python -m fim check -b "$RUNNER_TEMP/baseline.json" && exit 1 || test $? -eq 2
