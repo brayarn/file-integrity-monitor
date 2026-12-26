@@ -20,10 +20,12 @@ def site(tmp_path, monkeypatch):
     root = tmp_path / "site"
     (root / "config").mkdir(parents=True)
     (root / "logs").mkdir()
-    (root / "index.html").write_text("<h1>hi</h1>\n")
-    (root / "config" / "app.conf").write_text("debug=false\n")
-    (root / "logs" / "a.log").write_text("x\n")
-    (root / "run.sh").write_text("#!/bin/sh\n")
+    # write_bytes, not write_text: on Windows write_text turns "\n" into "\r\n",
+    # which changes the file's bytes, and so its fingerprint
+    (root / "index.html").write_bytes(b"<h1>hi</h1>\n")
+    (root / "config" / "app.conf").write_bytes(b"debug=false\n")
+    (root / "logs" / "a.log").write_bytes(b"x\n")
+    (root / "run.sh").write_bytes(b"#!/bin/sh\n")
     monkeypatch.setenv("FIM_KEY_FILE", str(tmp_path / "keys" / "key"))
     return root
 
@@ -81,6 +83,14 @@ def test_named_pipe_is_not_read(site):
     assert scan(site)["pipe"].type == "other"
 
 
+def test_line_ending_change_is_caught(site):
+    # Same text, different invisible bytes: "\n" vs "\r\n". It's a real change, so it must be reported.
+    before = scan(site)
+    (site / "config" / "app.conf").write_bytes(b"debug=false\r\n")
+    [change] = compare(before, scan(site)).changes
+    assert change.kind == "modified" and change.path == "config/app.conf"
+
+
 def test_unicode_file_names(site):
     (site / "résumé ☕.txt").write_text("hello")
     assert "résumé ☕.txt" in scan(site)
@@ -90,7 +100,7 @@ def test_unicode_file_names(site):
 
 def test_detects_every_kind_of_change(site):
     before = scan(site)
-    (site / "config" / "app.conf").write_text("debug=true\n")
+    (site / "config" / "app.conf").write_bytes(b"debug=true\n")
     (site / "index.html").unlink()
     (site / "backdoor.php").write_text("<?php evil(); ?>")
     report = compare(before, scan(site))
@@ -101,7 +111,7 @@ def test_detects_every_kind_of_change(site):
 
 def test_same_size_change_is_caught(site):
     before = scan(site)
-    (site / "config" / "app.conf").write_text("debug=FALSE\n")   # same length
+    (site / "config" / "app.conf").write_bytes(b"debug=FALSE\n")   # same length
     assert compare(before, scan(site)).count("modified") == 1
 
 
@@ -109,7 +119,7 @@ def test_reset_modified_time_does_not_hide_a_change(site):
     target = site / "config" / "app.conf"
     stat_before = target.stat()
     before = scan(site)
-    target.write_text("debug=FALSE\n")
+    target.write_bytes(b"debug=FALSE\n")
     os.utime(target, ns=(stat_before.st_atime_ns, stat_before.st_mtime_ns))  # attacker's `touch -r`
     assert compare(before, scan(site)).count("modified") == 1
 

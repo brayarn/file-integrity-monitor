@@ -55,6 +55,26 @@ everything, change the folder, strip the signature). Every one ends in a **TAMPE
 only Python versions that still get security updates.) The CI also runs an end-to-end demo: create a baseline,
 deface a file, expect exit code 1, tamper with the baseline, expect exit code 2.
 
+## v0.1.1: A Windows-only test failure
+
+CI failed on one job only, Windows, in one test:
+
+```
+assert files["config/app.conf"].sha256 == hashlib.sha256(b"debug=false\n").hexdigest()
+E  - 9844f3630c17...   (expected)
+E  + 0b3da35082b5...   (what Windows had on disk)
+```
+
+The monitor was right. The test wrote the file with `write_text("debug=false\n")`, and on Windows that silently
+becomes `debug=false\r\n`: one extra, invisible byte. The fingerprint of that exact content is `0b3da35082b5…`.
+
+- **Fix:** the tests write exact bytes (`write_bytes`), so every operating system gets identical files
+- **New test:** changing only the line ending (`\n` to `\r\n`) must be reported as a modification, because
+  the file's bytes really changed
+
+**Lesson:** hashing compares bytes, not what text looks like. Two files can look identical and still differ.
+This is also why CI runs on Windows, macOS and Linux: I'd never have seen this on Linux alone.
+
 ## What I learned
 
 - A hash tells you *that* something changed; a signature tells you whether you can trust the record of what it was
