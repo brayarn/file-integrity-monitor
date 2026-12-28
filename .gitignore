@@ -11,3 +11,7 @@ key
 fim-baseline.json
 *.tmp
 demo-site/
+
+# Webhook links and passwords are secrets
+.env
+*.env

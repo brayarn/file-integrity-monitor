@@ -102,16 +102,42 @@ One test uses **real** operating-system events, and CI runs it on Linux, Windows
 without watchdog to prove the fallback works. I ran the timing-sensitive tests 10 times in a row and four at once
 under load before shipping.
 
+## Step 8 (v0.3): Alerts
+
+A warning nobody sees is useless, so `--alert` sends changes to the desktop, Discord, Slack, any webhook, or email.
+
+**Alerts are an attack surface.** The interesting work was making sure an attacker can't abuse them:
+
+| Risk | Defence |
+| --- | --- |
+| A file named `@everyone [reset password](evil.example).php` pings the whole channel with a phishing link | Names are escaped per destination; Discord is sent `allowed_mentions: {"parse": []}` so it pings no one |
+| Quotes or `$(...)` in a name turn a desktop-notification command into code | Commands are argument lists, never shell strings; text is passed as data (argv on macOS, environment variables on Windows) |
+| A line break in a name adds an email header such as `Bcc:` | Line breaks are stripped from the subject; control characters from all names |
+| The webhook link leaks (anyone with it can post) | Read from environment variables only, never command-line options or the baseline; `.env` is git-ignored |
+| File paths sent across the internet unencrypted | Webhooks require `https://`; email requires STARTTLS or SSL and stops if the server can't encrypt |
+| Ransomware changes 10,000 files: 10,000 pings | Changes are grouped into one summary every 10 seconds |
+| Alerts delayed by grouping | Critical events (tampering, risky permissions) skip the wait |
+| A broken webhook crashes the monitor | Retry once, warn, keep watching |
+
+**Tested live** against a fake Discord server on my machine: a setuid change went out immediately as CRITICAL,
+300 files in a new `encrypted/` folder arrived as one message, and the malicious file name arrived as harmless
+plain text. The automated tests do the same with a real local HTTP server, and capture email and desktop commands
+instead of sending them.
+
+**CI:** each job now has a 15-minute time limit, so a real hang fails fast instead of running for hours.
+
 ## What I learned
 
 - A hash tells you *that* something changed; a signature tells you whether you can trust the record of what it was
 - Attackers attack the monitoring too, so design for "what if they edit the baseline?" from the start
 - Shortcuts like "skip unchanged timestamps" are exactly what an attacker exploits
 - Treat events as hints and verify against a trusted source: it's faster than polling and safer than trusting events
+- Every input an attacker controls (here, file names) must be treated as hostile wherever it ends up: a chat message, a command, an email header
 
 ## Screenshots to capture for the post
 
 - [ ] `fim check` catching a modified file, a deleted file, a new `backdoor.php` and a RISKY permission change
 - [ ] The TAMPER WARNING after editing the baseline by hand
 - [ ] `fim watch` catching a simulated attack live (a screen recording works best)
+- [ ] A Discord alert for a simulated attack, including the harmless-looking malicious file name
 - [ ] The Actions tab with every job green

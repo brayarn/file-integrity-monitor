@@ -4,6 +4,8 @@
     python -m fim check                compare FOLDER against the snapshot
     python -m fim update               accept the current state as the new trusted snapshot
     python -m fim watch                report changes live, as they happen (Ctrl+C to stop)
+    python -m fim watch --alert discord   ...and send alerts (desktop, discord, slack, webhook, email)
+    python -m fim alert-test --alert desktop   check that alerts reach you
 
 Exit codes (handy for scripts and scheduled jobs):
     0  nothing changed
@@ -24,6 +26,7 @@ from . import __version__
 from .baseline import BaselineError, build, default_key_path, entries, load_key, load_or_create_key, load_verified, save
 from .compare import Report, compare
 from .scanner import scan
+from . import alerts as alerting
 from . import watch as watching
 
 DEFAULT_BASELINE = "fim-baseline.json"
@@ -103,15 +106,54 @@ def _load(args):
     return data, root, baseline_path, key_path, current
 
 
+def _dispatcher(args, root: str):
+    """Build the alert dispatcher from --alert options, or None. Raises AlertError if misconfigured."""
+    if not getattr(args, "alert", None):
+        return None
+    sinks = alerting.sinks_from_env(args.alert)
+    return alerting.Dispatcher(sinks, root, window=getattr(args, "alert_window", 10.0))
+
+
 def cmd_check(args) -> int:
     try:
-        data, _, _, _, current = _load(args)
+        dispatcher = _dispatcher(args, "")
+    except alerting.AlertError as exc:
+        print(exc)
+        return 2
+    try:
+        data, root, _, _, current = _load(args)
     except BaselineError as exc:
         print(exc)
+        if dispatcher and "TAMPER" in str(exc):
+            dispatcher.send([watching.Event("tamper", args.baseline, str(exc).replace("TAMPER WARNING: ", "", 1), time.time())])
         return 2
     report = compare(entries(data), current)
     _print_report(report, args.json)
+    if dispatcher and not report.clean:
+        dispatcher.root = str(root)
+        now = time.time()
+        dispatcher.send([watching.Event(c.kind, c.path, c.detail, now) for c in report.changes])
     return 0 if report.clean else 1
+
+
+def cmd_alert_test(args) -> int:
+    try:
+        dispatcher = _dispatcher(args, "(test)")
+    except alerting.AlertError as exc:
+        print(exc)
+        return 2
+    if not dispatcher:
+        print("Choose at least one destination, e.g. --alert desktop")
+        return 2
+    failures = []
+    dispatcher.warn = failures.append
+    dispatcher.send([watching.Event("info", "alert-test", "If you can read this, alerts work.", time.time())])
+    for f in failures:
+        print(f"FAILED  {f}")
+    ok = [s.name for s in dispatcher.sinks if not any(f.startswith(s.name + ":") for f in failures)]
+    if ok:
+        print(f"Sent a test alert to: {', '.join(ok)}")
+    return 1 if failures else 0
 
 
 def cmd_update(args) -> int:
@@ -142,8 +184,15 @@ def cmd_watch(args) -> int:
         print(exc)
         return 2
     key = load_key(key_path)
+    try:
+        dispatcher = _dispatcher(args, str(root))
+    except alerting.AlertError as exc:
+        print(exc)
+        return 2
 
     def emit(event: watching.Event) -> None:
+        if dispatcher and event.kind != "info":
+            dispatcher.add(event)
         stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(event.time))
         if args.json:
             print(json.dumps({"time": stamp, "kind": event.kind, "path": event.path, "detail": event.detail}), flush=True)
@@ -161,13 +210,20 @@ def cmd_watch(args) -> int:
         if not args.poll and not use_events:
             print("Tip: pip install watchdog for instant detection instead of re-scanning.", flush=True)
     stop = threading.Event()
+    alert_thread = dispatcher.start_background(stop) if dispatcher else None
+    if dispatcher and not args.json:
+        print(f"Alerts: {', '.join(s.name for s in dispatcher.sinks)} (grouped every {dispatcher.window:g} s; "
+              "critical ones sent at once)", flush=True)
     try:
         watching.run(watcher, guard, stop, use_watchdog=use_events, interval=args.interval,
                      rescan_every=args.rescan)
     except KeyboardInterrupt:
-        stop.set()
         if not args.json:
             print("\nStopped watching.")
+    finally:
+        stop.set()
+        if alert_thread:
+            alert_thread.join(timeout=30)   # send anything still waiting before exiting
     return 0
 
 
@@ -193,8 +249,15 @@ def main(argv: list[str] | None = None) -> int:
     common(p)
     p.set_defaults(func=cmd_init)
 
+    def alert_options(p):
+        p.add_argument("--alert", action="append", default=[], metavar="WHERE",
+                       choices=["desktop", "discord", "slack", "webhook", "email"],
+                       help="send alerts: desktop, discord, slack, webhook or email (repeatable; "
+                            "secrets come from environment variables, see README)")
+
     p = sub.add_parser("check", help="compare the folder against the baseline")
     p.add_argument("--json", action="store_true", help="machine-readable output")
+    alert_options(p)
     common(p)
     p.set_defaults(func=cmd_check)
 
@@ -209,12 +272,19 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--rescan", type=float, default=300.0,
                    help="seconds between safety-net full re-scans in notification mode (default 300)")
     p.add_argument("--json", action="store_true", help="one JSON object per line, for other tools")
+    alert_options(p)
+    p.add_argument("--alert-window", type=float, default=10.0,
+                   help="group alerts sent within this many seconds into one message (default 10)")
     common(p)
     p.set_defaults(func=cmd_watch)
 
+    p = sub.add_parser("alert-test", help="send a test alert to check your setup")
+    alert_options(p)
+    p.set_defaults(func=cmd_alert_test)
+
     args = parser.parse_args(argv)
-    if getattr(args, "interval", 1) <= 0 or getattr(args, "rescan", 1) <= 0:
-        parser.error("--interval and --rescan must be positive")
+    if getattr(args, "interval", 1) <= 0 or getattr(args, "rescan", 1) <= 0 or getattr(args, "alert_window", 1) < 0:
+        parser.error("--interval and --rescan must be positive, and --alert-window can't be negative")
     return args.func(args)
 
 

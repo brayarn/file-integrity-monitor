@@ -26,6 +26,7 @@ ADDED         backdoor.php  (file)
    completely different.
 3. **`fim update`** accepts the current state as the new trusted baseline, after you've reviewed the changes.
 4. **`fim watch`** reports changes live, within about a second of them happening.
+5. **`--alert`** sends the news to your desktop, Discord, Slack, any webhook, or email.
 
 ### The part most tutorials skip: protecting the baseline
 
@@ -116,7 +117,52 @@ Watching demo-site using instant change notifications. Press Ctrl+C to stop.
   keeps using the trusted copy it loaded at startup
 - `--json` prints one JSON object per line, for other tools
 
-### 6. Accept real changes
+### 6. Get alerts
+
+Add `--alert` to `watch` or `check` (repeat it for several destinations). Secrets such as webhook links and
+passwords come from **environment variables**. They're never typed as options, because options end up in your
+shell history:
+
+| Destination | What to set |
+| --- | --- |
+| `--alert desktop` | Nothing. Uses macOS notifications, `notify-send` on Linux, or a Windows balloon |
+| `--alert discord` | `FIM_DISCORD_WEBHOOK` (Server Settings → Integrations → Webhooks) |
+| `--alert slack` | `FIM_SLACK_WEBHOOK` (an "Incoming Webhook" app) |
+| `--alert webhook` | `FIM_WEBHOOK_URL`, for your own tools (posts JSON) |
+| `--alert email` | `FIM_SMTP_HOST`, `FIM_EMAIL_FROM`, `FIM_EMAIL_TO`, and if needed `FIM_SMTP_PORT` (default 587), `FIM_SMTP_USER`, `FIM_SMTP_PASSWORD` |
+
+```bash
+export FIM_DISCORD_WEBHOOK="https://discord.com/api/webhooks/..."   # Windows PowerShell: $env:FIM_DISCORD_WEBHOOK="..."
+python -m fim alert-test --alert discord        # check it reaches you
+python -m fim watch --alert discord --alert desktop
+```
+
+What you'll receive:
+
+```text
+CRITICAL: 2 file changes on web-01
+Watched folder: /srv/site
+[CRITICAL] PERMISSIONS run.sh (0o644 -> 0o4755  [RISKY: now setuid])
+MODIFIED config/app.conf (12 -> 11 bytes)
+```
+
+- **No floods:** changes within 10 seconds (`--alert-window`) are grouped into one message, so 300 files
+  encrypted by ransomware arrive as one summary, not 300 pings
+- **Critical events are sent at once:** tamper warnings and risky permission changes skip the wait
+- **Attacker-proof formatting:** file names are attacker-controlled. A file named
+  `@everyone [reset password](evil.example).php` arrives as plain text that pings no one
+- **Encrypted only:** webhooks must use `https://`, and email is only sent over an encrypted connection
+- **A failed alert never stops the monitor.** It retries once, prints a warning and keeps watching
+
+**Scheduled checks instead of watching:** run `check --alert` from cron (Mac and Linux) or Task Scheduler
+(Windows). It only sends something when files changed or the baseline was tampered with:
+
+```bash
+# crontab -e: check every hour at minute 17
+17 * * * *  cd /path/to/file-integrity-monitor && FIM_DISCORD_WEBHOOK=... python3 -m fim check -b /path/to/fim-baseline.json --alert discord
+```
+
+### 7. Accept real changes
 
 ```bash
 python -m fim update          # shows the changes and asks you to type 'yes'
@@ -129,6 +175,8 @@ python -m fim update          # shows the changes and asks you to type 'yes'
 | `init FOLDER --ignore '*.log' --ignore 'cache/'` | Skip files or folders that change all the time |
 | `check --json`, `watch --json` | Machine-readable output |
 | `watch --poll --interval 5` | Re-scan every 5 seconds instead of using change notifications |
+| `--alert WHERE`, `--alert-window N` | Send alerts; group those within N seconds (default 10) |
+| `alert-test --alert WHERE` | Send a test alert |
 | `-b FILE` | Use a baseline somewhere other than `./fim-baseline.json` |
 | `--key FILE`, or `FIM_KEY_FILE` | Use a key somewhere other than your user config folder |
 
@@ -154,16 +202,17 @@ file-integrity-monitor/
 │   ├── baseline.py    # signed baseline: HMAC key, save, verify
 │   ├── compare.py     # what changed, and which permission changes are risky
 │   ├── watch.py       # live watching: OS events or polling, re-verified against the baseline
+│   ├── alerts.py      # desktop, Discord, Slack, webhook and email alerts, batched and escaped
 │   └── cli.py         # init / check / update
 ├── tests/
 │   ├── test_fim.py    # every change type, every tamper attempt
-│   └── test_watch.py  # live watching, including real OS change events
+│   ├── test_watch.py  # live watching, including real OS change events
+│   └── test_alerts.py # batching, escaping malicious names, https and email encryption
 └── docs/BUILD_LOG.md  # step-by-step build notes
 ```
 
 ## Limitations and next steps
 
-- Changes are shown in the terminal. Alerts (desktop, Discord, email) come in the next version
 - If an attacker gets your **key** too, they can re-sign the baseline. For real protection keep the key, or the
   whole baseline, on a different machine
 - One folder per baseline. Use several baselines (`-b`) to watch several folders
