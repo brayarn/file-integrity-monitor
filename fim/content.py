@@ -113,7 +113,7 @@ class ContentStore:
                     pass
 
 
-def snapshot(store: ContentStore, root: Path, files: dict, patterns: list[str]) -> int:
+def snapshot(store: ContentStore, root: Path, files: dict, patterns: list[str], prune: bool = True) -> int:
     """Save copies of baseline files matching the --diff patterns. Returns how many."""
     from .scanner import is_ignored
     saved, keep = 0, set()
@@ -122,7 +122,8 @@ def snapshot(store: ContentStore, root: Path, files: dict, patterns: list[str]) 
             if store.save(root / rel, entry.sha256):
                 saved += 1
                 keep.add(entry.sha256)
-    store.prune(keep)
+    if prune:
+        store.prune(keep)
     return saved
 
 

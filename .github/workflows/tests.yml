@@ -43,7 +43,7 @@ jobs:
           python -m fim check -b "$RUNNER_TEMP/baseline.json" && exit 1 || test $? -eq 2
 
   without-watchdog:
-    name: Zero dependencies (polling fallback, no watchdog)
+    name: Zero dependencies (no watchdog, no cryptography)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

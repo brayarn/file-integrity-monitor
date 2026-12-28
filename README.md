@@ -28,6 +28,7 @@ ADDED         backdoor.php  (file)
 4. **`fim watch`** reports changes live, within about a second of them happening.
 5. **`--alert`** sends the news to your desktop, Discord, Slack, any webhook, or email.
 6. **`--diff`** shows *what* changed inside text files, not just that they changed.
+7. **Public-key signatures** (optional) mean the watched machine can check the baseline but never forge one.
 
 ### The part most tutorials skip: protecting the baseline
 
@@ -44,6 +45,22 @@ changes. So the baseline is **signed with HMAC-SHA256** using a secret key that 
 
 The tool refuses to put the key inside the watched folder, and creates it readable only by your user account.
 
+### Going further: public-key signatures
+
+The secret key above has one weakness: it lives on the watched machine, so an attacker who fully takes over that
+machine can read it and re-sign a baseline that approves their own changes.
+
+With **public-key signatures (Ed25519)** there are two keys. The **private key** signs, and stays on a trusted
+machine or a USB stick. The **public key** can only *check* signatures, and goes on the watched machine. Even full
+control of the watched machine can't produce a baseline the public key accepts.
+
+| Attack on the watched machine | Result |
+| --- | --- |
+| Run `fim update` to approve the change | Refused: the machine only has the public key |
+| Re-sign with a made-up secret key and relabel the file as HMAC ("algorithm confusion") | TAMPER WARNING: the method comes from the key *you* provide, never from the file |
+| Keep the Ed25519 label and forge the signature | TAMPER WARNING |
+| Send the admin a malicious update to sign | `fim sign --against` shows exactly what would be approved, e.g. `ADDED shell.php` |
+
 ### Other safety choices
 
 - **Symlinks are recorded, never followed,** so a link can't point the scan outside the folder or into a loop
@@ -55,8 +72,8 @@ The tool refuses to put the key inside the watched folder, and creates it readab
 
 ### Requirements
 
-- Python 3.10 or newer ([download](https://www.python.org/downloads/)). No other packages needed; `watchdog` is
-  optional, for instant live watching (`pip install -r requirements.txt`)
+- Python 3.10 or newer ([download](https://www.python.org/downloads/)). No other packages needed. Two are optional:
+  `watchdog` for instant live watching, and `cryptography` for public-key signatures (`pip install -r requirements.txt`)
 
 ### 1. Get the code
 
@@ -200,7 +217,46 @@ MODIFIED config/app.conf (12 -> 11 bytes)
 17 * * * *  cd /path/to/file-integrity-monitor && FIM_DISCORD_WEBHOOK=... python3 -m fim check -b /path/to/fim-baseline.json --alert discord
 ```
 
-### 8. Accept real changes
+### 8. Use public-key signatures (optional)
+
+```bash
+pip install cryptography
+```
+
+**On a trusted machine** (your laptop, or one that's offline), create the key pair:
+
+```bash
+python -m fim keygen --public fim-signing.pub
+```
+
+The private key goes into your user config folder, readable only by you. Set `FIM_SIGNING_PASSPHRASE` before
+running `keygen` to also encrypt it with a passphrase. Copy **only** `fim-signing.pub` to the watched machine.
+
+**Option A: plug the private key in when needed** (USB stick):
+
+```bash
+python -m fim init demo-site --sign-with /media/usb/signing.key          # on the watched machine
+python -m fim check --verify-with fim-signing.pub                         # day to day: public key only
+python -m fim update --sign-with /media/usb/signing.key                   # approve changes
+```
+
+**Option B: the private key never touches the watched machine:**
+
+```bash
+# on the watched machine: write an UNSIGNED proposal (it approves nothing)
+python -m fim update --verify-with fim-signing.pub --propose update.json
+# copy update.json to the trusted machine, then review and sign it there:
+python -m fim sign update.json --sign-with ~/.config/fim/signing.key --against fim-baseline.json -o fim-baseline.json
+# copy the signed fim-baseline.json back to the watched machine
+```
+
+`sign` shows exactly what you're approving, and warns if the proposal widens the ignore list or changes the
+watched folder. Treat a proposal as untrusted: it came from the machine you're protecting. (`init --propose` works
+the same way for the first baseline.)
+
+Set `FIM_PUBLIC_KEY_FILE` so you don't have to type `--verify-with` every time.
+
+### 9. Accept real changes
 
 ```bash
 python -m fim update          # shows the changes and asks you to type 'yes'
@@ -216,6 +272,9 @@ python -m fim update          # shows the changes and asks you to type 'yes'
 | `init --diff PATTERN` | Keep trusted copies of matching text files, to show what changed (repeatable) |
 | `--alert WHERE`, `--alert-window N` | Send alerts; group those within N seconds (default 10) |
 | `--alert-diffs` | Include diffs in alerts (off by default) |
+| `keygen` | Create an Ed25519 key pair |
+| `--sign-with KEY`, `--verify-with PUB` | Sign with a private key; check with a public key |
+| `init/update --propose FILE`, `sign FILE --against BASELINE -o OUT` | Approve changes without the private key ever touching the watched machine |
 | `alert-test --alert WHERE` | Send a test alert |
 | `-b FILE` | Use a baseline somewhere other than `./fim-baseline.json` |
 | `--key FILE`, or `FIM_KEY_FILE` | Use a key somewhere other than your user config folder |
@@ -244,19 +303,22 @@ file-integrity-monitor/
 │   ├── watch.py       # live watching: OS events or polling, re-verified against the baseline
 │   ├── alerts.py      # desktop, Discord, Slack, webhook and email alerts, batched and escaped
 │   ├── content.py     # trusted copies and diffs: verified, redacted, cleaned
+│   ├── pubkey.py      # Ed25519 keys: sign on a trusted machine, verify on the watched one
 │   └── cli.py         # init / check / update
 ├── tests/
 │   ├── test_fim.py    # every change type, every tamper attempt
 │   ├── test_watch.py  # live watching, including real OS change events
 │   ├── test_alerts.py # batching, escaping malicious names, https and email encryption
-│   └── test_content.py # diffs: redaction, tampered copies, hidden escape codes
+│   ├── test_content.py # diffs: redaction, tampered copies, hidden escape codes
+│   └── test_pubkey.py # public-key signing, forgery and algorithm-confusion attacks
 └── docs/BUILD_LOG.md  # step-by-step build notes
 ```
 
 ## Limitations and next steps
 
-- If an attacker gets your **key** too, they can re-sign the baseline. For real protection keep the key, or the
-  whole baseline, on a different machine
+- With the default secret key, an attacker who fully controls the machine can read the key and re-sign the
+  baseline. Public-key signatures close that gap. An attacker can still stop the monitor from running, so watch
+  for missing alerts too
 - One folder per baseline. Use several baselines (`-b`) to watch several folders
 
 ## Responsible use

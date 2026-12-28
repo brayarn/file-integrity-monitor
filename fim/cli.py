@@ -6,6 +6,8 @@
     python -m fim watch                report changes live, as they happen (Ctrl+C to stop)
     python -m fim watch --alert discord   ...and send alerts (desktop, discord, slack, webhook, email)
     python -m fim alert-test --alert desktop   check that alerts reach you
+    python -m fim keygen               create a public-key pair (the watched machine only gets the public key)
+    python -m fim sign PROPOSAL        approve a proposed baseline with your private key, on a trusted machine
 
 Exit codes (handy for scripts and scheduled jobs):
     0  nothing changed
@@ -23,7 +25,13 @@ import time
 from pathlib import Path
 
 from . import __version__
-from .baseline import BaselineError, build, default_key_path, entries, load_key, load_or_create_key, load_verified, save
+import os
+
+from . import pubkey
+from .baseline import (FORMAT, BaselineError, build, default_key_path, entries, load_key, load_or_create_key,
+                       load_verified, make_body, read_json, save, sign_body, signature_alg)
+
+PROPOSAL_FORMAT = "fim-proposal/1"
 from .compare import Report, compare
 from .scanner import scan
 from . import alerts as alerting
@@ -82,27 +90,83 @@ def _print_report(report: Report, as_json: bool) -> None:
     print(f"\n{plural(len(report.changes), 'change')} ({summary}) in {plural(report.checked, 'file')}.")
 
 
+def _passphrase() -> bytes | None:
+    value = os.environ.get("FIM_SIGNING_PASSPHRASE")
+    return value.encode("utf-8") if value else None
+
+
+def _sign_with_path(args) -> Path | None:
+    value = getattr(args, "sign_with", None) or os.environ.get("FIM_SIGNING_KEY_FILE")
+    return Path(value).expanduser() if value else None
+
+
+def _verify_with_path(args) -> Path | None:
+    value = getattr(args, "verify_with", None) or os.environ.get("FIM_PUBLIC_KEY_FILE")
+    return Path(value).expanduser() if value else None
+
+
+def _signer(args):
+    """Ed25519 signer from --sign-with, or None."""
+    path = _sign_with_path(args)
+    return pubkey.Ed25519Signer(path, _passphrase()) if path else None
+
+
+def _verifier(args):
+    """What checks the baseline: a public key (--verify-with), the public half of --sign-with,
+    or by default the HMAC secret key. Chosen from what YOU provide, never from the file."""
+    pub = _verify_with_path(args)
+    if pub:
+        return pubkey.Ed25519Verifier.from_file(pub)
+    signer = _signer(args)
+    if signer:
+        return signer.verifier()
+    key_path = Path(args.key).expanduser() if args.key else default_key_path()
+    return load_key(key_path)
+
+
+def _write_proposal(body: dict, path: Path) -> None:
+    path.write_text(json.dumps({"format": PROPOSAL_FORMAT, "baseline": body}, indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8")
+
+
 def cmd_init(args) -> int:
     root = Path(args.folder).resolve()
     if not root.is_dir():
         print(f"{root} is not a folder.")
         return 2
     baseline_path = Path(args.baseline).resolve()
-    key_path = Path(args.key).expanduser() if args.key else default_key_path()
-    if _is_inside(key_path, root):
+    sign_path = _sign_with_path(args)
+    key_path = sign_path or (Path(args.key).expanduser() if args.key else default_key_path())
+    if not args.propose and _is_inside(key_path, root):
         print(f"Refusing: the key {key_path} is inside the watched folder. Anyone who can change the files "
-              "could then re-sign the baseline. Keep the key somewhere else (see --key).")
+              "could then re-sign the baseline. Keep the key somewhere else (see --key or --sign-with).")
         return 2
-    if baseline_path.exists() and not args.force:
+    if baseline_path.exists() and not args.force and not args.propose:
         print(f"{baseline_path} already exists. Use 'fim update' to accept changes, or --force to start over.")
         return 2
-    key, created = load_or_create_key(key_path)
+    try:
+        signer = None if args.propose else _signer(args)
+    except pubkey.PublicKeyError as exc:
+        print(exc)
+        return 2
     files = scan(root, args.ignore, exclude_paths=_excluded(baseline_path))
-    save(build(root, files, args.ignore, key, args.diff), baseline_path)
-    print(f"Trusted baseline of {plural(len(files), 'file')} saved to {baseline_path}, signed with the key at {key_path}.")
+    created = False
+    if args.propose:
+        _write_proposal(make_body(root, files, args.ignore, args.diff), Path(args.propose))
+        print(f"Proposed baseline of {plural(len(files), 'file')} written to {args.propose}. It is NOT trusted yet: "
+              f"copy it to the machine with your private key and run 'fim sign {Path(args.propose).name} "
+              f"--sign-with YOUR.key -o {baseline_path.name}', then copy the signed baseline back to {baseline_path}.")
+    elif signer:
+        save(build(root, files, args.ignore, signer, args.diff), baseline_path)
+        print(f"Trusted baseline of {plural(len(files), 'file')} saved to {baseline_path}, signed with the "
+              f"private key {signer.key_id}. The watched machine only needs the public key (--verify-with).")
+    else:
+        key, created = load_or_create_key(key_path)
+        save(build(root, files, args.ignore, key, args.diff), baseline_path)
+        print(f"Trusted baseline of {plural(len(files), 'file')} saved to {baseline_path}, signed with the key at {key_path}.")
     if args.diff:
         store_dir = contents.store_dir_for(baseline_path)
-        n = contents.snapshot(contents.ContentStore(store_dir), root, files, args.diff)
+        n = contents.snapshot(contents.ContentStore(store_dir), root, files, args.diff, prune=not args.propose)
         print(f"Kept trusted copies of {plural(n, 'text file')} for diffs, in {store_dir} (readable only by you). "
               "They may contain secrets: keep that folder private.")
     if created:
@@ -116,7 +180,28 @@ def cmd_init(args) -> int:
 def _load(args):
     key_path = Path(args.key).expanduser() if args.key else default_key_path()
     baseline_path = Path(args.baseline).resolve()
-    data = load_verified(baseline_path, load_key(key_path))
+    def public_key_hint():
+        try:
+            return signature_alg(read_json(baseline_path)) == "Ed25519"
+        except BaselineError:
+            return False
+    hint = (f"{baseline_path} is signed with a public key. Check it with --verify-with YOUR.pub "
+            "(or set FIM_PUBLIC_KEY_FILE).")
+    try:
+        verifier = _verifier(args)
+    except pubkey.PublicKeyError as exc:
+        raise BaselineError(str(exc)) from None
+    except BaselineError:
+        if public_key_hint():
+            raise BaselineError(hint) from None
+        raise
+    try:
+        data = load_verified(baseline_path, verifier)
+    except BaselineError:
+        if isinstance(verifier, (bytes, bytearray)) and public_key_hint():
+            raise BaselineError(hint) from None
+        raise
+    args._verifier = verifier
     root = Path(data["root"])
     if not root.is_dir():
         raise BaselineError(f"The watched folder {root} no longer exists.")
@@ -203,15 +288,36 @@ def cmd_update(args) -> int:
         return 0
     _attach_diffs(report, data, root, baseline_path)
     _print_report(report, as_json=False)
-    if not args.yes:
+    if not args.yes and not args.propose:   # a proposal approves nothing, so there's nothing to confirm
         answer = input("\nAccept ALL of these changes as the new trusted state? Type 'yes': ").strip().lower()
         if answer != "yes":
             print("Not updated.")
             return 1
     patterns = data.get("diff", [])
-    save(build(root, current, data["ignore"], load_key(key_path), patterns), baseline_path)
+    store = contents.ContentStore(contents.store_dir_for(baseline_path))
+    if args.propose:
+        _write_proposal(make_body(root, current, data["ignore"], patterns), Path(args.propose))
+        if patterns:
+            contents.snapshot(store, root, current, patterns, prune=False)
+        print(f"Proposal written to {args.propose}. Nothing is trusted until you sign it with your private key: "
+              f"fim sign {Path(args.propose).name} --sign-with YOUR.key --against {baseline_path.name} -o {baseline_path.name}")
+        return 0
+    if isinstance(args._verifier, (bytes, bytearray)):
+        signer = args._verifier                       # HMAC: the same secret signs
+    else:
+        try:
+            signer = _signer(args)
+        except pubkey.PublicKeyError as exc:
+            print(exc)
+            return 2
+        if signer is None:
+            print("This baseline is signed with a public key, and this machine only has the public half, "
+                  "so it can't approve changes. Use --sign-with YOUR.key, or --propose proposal.json and sign it "
+                  "on the trusted machine.")
+            return 2
+    save(build(root, current, data["ignore"], signer, patterns), baseline_path)
     if patterns:   # copies of the new trusted versions; old ones (and any old secrets in them) are deleted
-        contents.snapshot(contents.ContentStore(contents.store_dir_for(baseline_path)), root, current, patterns)
+        contents.snapshot(store, root, current, patterns)
     print(f"Baseline updated and re-signed ({plural(len(current), 'file')}).")
     return 0
 
@@ -222,7 +328,7 @@ def cmd_watch(args) -> int:
     except BaselineError as exc:
         print(exc)
         return 2
-    key = load_key(key_path)
+    verifier = args._verifier
     try:
         dispatcher = _dispatcher(args, str(root))
     except alerting.AlertError as exc:
@@ -243,7 +349,7 @@ def cmd_watch(args) -> int:
 
     watcher = watching.Watcher(root, entries(data), data["ignore"], _excluded(baseline_path), emit,
                                differ=_differ(data, root, baseline_path))
-    guard = watching.BaselineGuard(baseline_path, lambda: load_verified(baseline_path, key))
+    guard = watching.BaselineGuard(baseline_path, lambda: load_verified(baseline_path, verifier))
     use_events = not args.poll and watching.watchdog_available()
     how = "instant change notifications" if use_events else f"a re-scan every {args.interval:g} s"
     if not args.json:
@@ -268,6 +374,74 @@ def cmd_watch(args) -> int:
     return 0
 
 
+def cmd_keygen(args) -> int:
+    private = Path(args.private).expanduser() if args.private else default_key_path().with_name("signing.key")
+    public = Path(args.public).expanduser()
+    try:
+        kid = pubkey.generate(private, public, _passphrase())
+    except pubkey.PublicKeyError as exc:
+        print(exc)
+        return 2
+    print(f"Created key pair {kid}:")
+    print(f"  private (signs):  {private}   <- keep on a trusted machine or USB stick, NEVER on the watched machine")
+    print(f"  public (checks):  {public}   <- copy to the watched machine and use --verify-with")
+    if not _passphrase():
+        print("Tip: set FIM_SIGNING_PASSPHRASE before keygen to encrypt the private key with a passphrase.")
+    return 0
+
+
+def _validate_proposal(data: dict) -> dict:
+    """A proposal comes from the watched machine, so treat it as untrusted input."""
+    body = data.get("baseline") if isinstance(data, dict) and data.get("format") == PROPOSAL_FORMAT else None
+    ok = (isinstance(body, dict) and body.get("format") == FORMAT and isinstance(body.get("root"), str)
+          and isinstance(body.get("ignore"), list) and isinstance(body.get("diff", []), list)
+          and isinstance(body.get("files"), dict)
+          and all(isinstance(k, str) and isinstance(v, dict) for k, v in body["files"].items()))
+    if not ok:
+        raise BaselineError("That isn't a valid proposal file.")
+    entries(body)   # raises if any entry is malformed
+    return body
+
+
+def cmd_sign(args) -> int:
+    try:
+        signer = _signer(args)
+        if signer is None:
+            print("Use --sign-with YOUR.key (or set FIM_SIGNING_KEY_FILE).")
+            return 2
+        body = _validate_proposal(read_json(Path(args.proposal)))
+    except (pubkey.PublicKeyError, BaselineError, TypeError, KeyError) as exc:
+        print(exc if str(exc) else "That isn't a valid proposal file.")
+        return 2
+    print(f"Proposal for {body['root']}: {plural(len(body['files']), 'file')}, ignoring {body['ignore'] or 'nothing'}, "
+          f"diffs for {body.get('diff') or 'nothing'}.")
+    if args.against:
+        try:
+            current = load_verified(Path(args.against), signer.verifier())
+        except BaselineError as exc:
+            print(f"Refusing: the current baseline doesn't verify with your key, so it can't be compared. {exc}")
+            return 2
+        for field in ("root", "ignore", "diff"):
+            if current.get(field) != body.get(field):
+                print(f"WARNING: the proposal changes '{field}': {current.get(field)!r} -> {body.get(field)!r}")
+        report = compare(entries(current), entries(body))
+        if report.clean:
+            print("The proposal matches the current baseline: nothing would change.")
+        else:
+            print("Signing this proposal approves these changes:\n")
+            _print_report(report, as_json=False)
+    else:
+        print("No --against baseline given, so you can't see what changed. Only sign proposals you created yourself.")
+    if not args.yes:
+        answer = input("\nSign it? Everything above becomes trusted. Type 'yes': ").strip().lower()
+        if answer != "yes":
+            print("Not signed.")
+            return 1
+    save(sign_body(body, signer), Path(args.output))
+    print(f"Signed baseline written to {args.output} (key {signer.key_id}). Copy it to the watched machine.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -281,12 +455,18 @@ def main(argv: list[str] | None = None) -> int:
     def common(p):
         p.add_argument("-b", "--baseline", default=DEFAULT_BASELINE, help=f"baseline file (default: {DEFAULT_BASELINE})")
         p.add_argument("--key", help="secret key file (default: your user config folder, or $FIM_KEY_FILE)")
+        p.add_argument("--verify-with", metavar="PUBLIC_KEY",
+                       help="check a public-key-signed baseline with this public key (or $FIM_PUBLIC_KEY_FILE)")
+        p.add_argument("--sign-with", metavar="PRIVATE_KEY",
+                       help="sign with this Ed25519 private key (or $FIM_SIGNING_KEY_FILE)")
 
     p = sub.add_parser("init", help="take a trusted snapshot of a folder")
     p.add_argument("folder")
     p.add_argument("--ignore", action="append", default=[], metavar="PATTERN",
                    help="skip matching files, e.g. '*.log' or 'cache/' (repeatable)")
     p.add_argument("--force", action="store_true", help="overwrite an existing baseline")
+    p.add_argument("--propose", metavar="FILE",
+                   help="write an UNSIGNED proposal instead, to sign on a trusted machine with 'fim sign'")
     p.add_argument("--diff", action="append", default=[], metavar="PATTERN",
                    help="keep trusted copies of matching small text files, to show WHAT changed, "
                         "e.g. '*.conf' or 'config/' (repeatable; copies may contain secrets)")
@@ -309,6 +489,8 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("update", help="accept the current state as trusted")
     p.add_argument("--yes", action="store_true", help="don't ask for confirmation")
+    p.add_argument("--propose", metavar="FILE",
+                   help="write an UNSIGNED proposal instead, to sign on a trusted machine with 'fim sign'")
     common(p)
     p.set_defaults(func=cmd_update)
 
@@ -323,6 +505,19 @@ def main(argv: list[str] | None = None) -> int:
                    help="group alerts sent within this many seconds into one message (default 10)")
     common(p)
     p.set_defaults(func=cmd_watch)
+
+    p = sub.add_parser("keygen", help="create an Ed25519 key pair for public-key signatures")
+    p.add_argument("--private", metavar="FILE", help="where to save the private key (default: your user config folder)")
+    p.add_argument("--public", metavar="FILE", default="fim-signing.pub", help="where to save the public key")
+    p.set_defaults(func=cmd_keygen)
+
+    p = sub.add_parser("sign", help="sign a proposal with your private key (run on the trusted machine)")
+    p.add_argument("proposal")
+    p.add_argument("-o", "--output", required=True, help="where to write the signed baseline")
+    p.add_argument("--against", metavar="BASELINE", help="the current baseline, to show exactly what you're approving")
+    p.add_argument("--sign-with", metavar="PRIVATE_KEY", help="your Ed25519 private key (or $FIM_SIGNING_KEY_FILE)")
+    p.add_argument("--yes", action="store_true", help="don't ask for confirmation")
+    p.set_defaults(func=cmd_sign)
 
     p = sub.add_parser("alert-test", help="send a test alert to check your setup")
     alert_options(p)

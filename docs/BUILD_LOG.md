@@ -151,6 +151,39 @@ To show a diff you need a copy of the trusted version. Keeping copies creates ne
 followed by escape codes meant to erase it (shown with visible `\x1b[1A\x1b[2K` markers), and an edited trusted copy
 (refused). 28 new tests, 98 in total.
 
+## Step 10 (v0.5): Public-key signatures
+
+**The remaining weakness:** the HMAC secret key that signs the baseline must live on the watched machine, because
+the same key verifies. An attacker with full control of that machine can read it and re-sign.
+
+**The fix: Ed25519 public-key signatures.** The private key signs and stays on a trusted machine; the public key
+only verifies and goes on the watched machine. `fim keygen` creates the pair. The private key is written with
+`O_EXCL` and `0600`, and is encrypted if `FIM_SIGNING_PASSPHRASE` is set.
+
+**Approving changes without moving the private key:** the watched machine writes an *unsigned proposal*
+(`update --propose`). On the trusted machine, `fim sign --against` verifies the current baseline, shows exactly what
+the proposal would approve, warns if it widens the ignore list, and only then signs. The proposal is treated as
+untrusted input, because it comes from the machine being protected.
+
+**Algorithm confusion.** If a verifier trusts the `"alg"` written in the file, an attacker can relabel the baseline
+"HMAC" and sign it with any secret key they like. (The same bug has broken many web-token libraries.) So the
+verification method comes from the key the *admin* provides, and a mismatch is a TAMPER WARNING.
+
+**Tested by attacking it** as someone in full control of the watched machine:
+
+| Attack | Result |
+| --- | --- |
+| `fim update` to approve a web shell | Refused: only the public key is present |
+| Re-sign with an attacker's secret key, relabel as HMAC | TAMPER WARNING (also when the admin is tricked into passing that key with `--key`) |
+| Keep the Ed25519 label, forge the signature | TAMPER WARNING |
+| Ask the admin to sign a malicious proposal | `sign` shows `ADDED shell.php` before asking |
+
+**A bug I found by attacking it:** `update --propose` first asked "Accept ALL of these changes?" and sat waiting for
+an answer. A proposal approves nothing, so it shouldn't ask. Fixed, with a regression test that fails on the old code.
+
+`cryptography` is optional. Without it, everything else still works and the 23 public-key tests are skipped. CI
+checks both cases. 121 tests in total.
+
 ## What I learned
 
 - A hash tells you *that* something changed; a signature tells you whether you can trust the record of what it was
@@ -159,6 +192,8 @@ followed by escape codes meant to erase it (shown with visible `\x1b[1A\x1b[2K` 
 - Treat events as hints and verify against a trusted source: it's faster than polling and safer than trusting events
 - Every input an attacker controls (here, file names) must be treated as hostile wherever it ends up: a chat message, a command, an email header
 - Every feature that stores data (here, copies for diffs) creates something new to protect: decide who can read it, how it's verified, and when it's deleted
+- Separate "can check" from "can approve": put only the public key where attackers might be
+- Never let data choose how it gets verified
 
 ## Screenshots to capture for the post
 
@@ -167,4 +202,5 @@ followed by escape codes meant to erase it (shown with visible `\x1b[1A\x1b[2K` 
 - [ ] `fim watch` catching a simulated attack live (a screen recording works best)
 - [ ] A Discord alert for a simulated attack, including the harmless-looking malicious file name
 - [ ] A diff showing `listen=0.0.0.0` and `db_password=[REDACTED]`, and the visible escape-code markers
+- [ ] The algorithm-confusion attack ending in TAMPER WARNING, and `fim sign --against` showing `ADDED shell.php`
 - [ ] The Actions tab with every job green

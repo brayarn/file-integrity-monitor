@@ -1,1 +1,2 @@
-watchdog>=4  # optional: instant change notifications for "fim watch"
+watchdog>=4      # optional: instant change notifications for "fim watch"
+cryptography>=42 # optional: public-key signatures (fim keygen, --sign-with, --verify-with)
