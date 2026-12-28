@@ -75,13 +75,14 @@ def sign(body: dict, key: bytes) -> str:
     return hmac.new(key, _canonical(body), hashlib.sha256).hexdigest()
 
 
-def build(root: Path, files: dict[str, Entry], ignore: list[str], key: bytes) -> dict:
+def build(root: Path, files: dict[str, Entry], ignore: list[str], key: bytes, diff: list[str] | None = None) -> dict:
     body = {
         "format": FORMAT,
         "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "root": str(root),
         "algorithm": "sha256",
         "ignore": list(ignore),
+        "diff": list(diff or []),   # which files keep a trusted copy for diffs (signed, so it can't be switched off quietly)
         "files": {path: e.to_dict() for path, e in sorted(files.items())},
     }
     return {**body, "signature": {"alg": "HMAC-SHA256", "value": sign(body, key)}}

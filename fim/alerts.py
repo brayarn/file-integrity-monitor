@@ -59,7 +59,7 @@ def _clip(text: str, limit: int = MAX_NAME) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-def summarize(events: list[Event], root: str) -> tuple[str, list[str], bool]:
+def summarize(events: list[Event], root: str, include_diffs: bool = False) -> tuple[str, list[str], bool]:
     """Return (title, lines, critical) for a batch of events. Plain text; each sink escapes it."""
     critical = any(is_critical(e) for e in events)
     changes = [e for e in events if e.kind not in ("info",)]
@@ -68,8 +68,12 @@ def summarize(events: list[Event], root: str) -> tuple[str, list[str], bool]:
     what = ", ".join(f"{n} {k}" for k, n in counts.most_common())
     title = f"{'CRITICAL: ' if critical else ''}{len(changes)} file change{'s' if len(changes) != 1 else ''} on {host}"
     ordered = sorted(events, key=lambda e: (not is_critical(e), e.time))
-    lines = [f"{'[CRITICAL] ' if is_critical(e) else ''}{LABELS.get(e.kind, e.kind.upper())} "
-             f"{_clip(e.path)}{f' ({_clip(e.detail, 300)})' if e.detail else ''}" for e in ordered[:MAX_LINES]]
+    lines = []
+    for e in ordered[:MAX_LINES]:
+        lines.append(f"{'[CRITICAL] ' if is_critical(e) else ''}{LABELS.get(e.kind, e.kind.upper())} "
+                     f"{_clip(e.path)}{f' ({_clip(e.detail, 300)})' if e.detail else ''}")
+        if include_diffs and e.diff:
+            lines += ["    " + _clip(d, 300) for d in e.diff[:10]]
     if len(ordered) > MAX_LINES:
         lines.append(f"...and {len(ordered) - MAX_LINES:,} more ({what})")
     lines.insert(0, f"Watched folder: {_clip(root, 300)}")
@@ -258,8 +262,9 @@ class Dispatcher:
     """Collects events and sends one summary per window. Critical events flush immediately."""
 
     def __init__(self, sinks: list, root: str, window: float = 10.0,
-                 warn: Callable[[str], None] | None = None, clock=time.monotonic):
+                 warn: Callable[[str], None] | None = None, clock=time.monotonic, include_diffs: bool = False):
         self.sinks, self.root, self.window = sinks, root, window
+        self.include_diffs = include_diffs   # off by default: diffs can reveal file contents
         self.warn = warn or (lambda m: print(f"Alert warning: {m}", file=sys.stderr, flush=True))
         self.clock = clock
         self.pending: list[Event] = []
@@ -289,7 +294,7 @@ class Dispatcher:
             self.send(batch)
 
     def send(self, batch: list[Event]) -> None:
-        title, lines, critical = summarize(batch, self.root)
+        title, lines, critical = summarize(batch, self.root, self.include_diffs)
         self.sent_batches += 1
         for sink in self.sinks:
             for attempt in (1, 2):

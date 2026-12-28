@@ -15,3 +15,6 @@ demo-site/
 # Webhook links and passwords are secrets
 .env
 *.env
+
+# Trusted copies for diffs may contain secrets
+*.content/

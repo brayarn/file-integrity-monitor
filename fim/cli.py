@@ -27,6 +27,7 @@ from .baseline import BaselineError, build, default_key_path, entries, load_key,
 from .compare import Report, compare
 from .scanner import scan
 from . import alerts as alerting
+from . import content as contents
 from . import watch as watching
 
 DEFAULT_BASELINE = "fim-baseline.json"
@@ -50,12 +51,23 @@ def _is_inside(path: Path, root: Path) -> bool:
         return False
 
 
+def _excluded(baseline_path: Path) -> set[Path]:
+    """Our own files, never reported as changes: the baseline, its temp file and its copies folder."""
+    return {baseline_path, baseline_path.with_name(baseline_path.name + ".tmp"), contents.store_dir_for(baseline_path)}
+
+
+def _print_diff(diff: list[str] | None, indent: str = "    ") -> None:
+    for line in diff or []:
+        print(f"{indent}{line}")
+
+
 def _print_report(report: Report, as_json: bool) -> None:
     if as_json:
         print(json.dumps({
             "clean": report.clean,
             "checked": report.checked,
-            "changes": [{"kind": c.kind, "path": c.path, "detail": c.detail} for c in report.changes],
+            "changes": [{"kind": c.kind, "path": c.path, "detail": c.detail,
+                         **({"diff": c.diff} if c.diff else {})} for c in report.changes],
         }, indent=2))
         return
     if report.clean:
@@ -65,6 +77,7 @@ def _print_report(report: Report, as_json: bool) -> None:
     for c in report.changes:
         detail = f"  ({c.detail})" if c.detail else ""
         print(f"{LABELS[c.kind]:<13} {c.path}{detail}")
+        _print_diff(c.diff)
     summary = ", ".join(f"{report.count(k)} {k}" for k in LABELS if report.count(k))
     print(f"\n{plural(len(report.changes), 'change')} ({summary}) in {plural(report.checked, 'file')}.")
 
@@ -84,9 +97,14 @@ def cmd_init(args) -> int:
         print(f"{baseline_path} already exists. Use 'fim update' to accept changes, or --force to start over.")
         return 2
     key, created = load_or_create_key(key_path)
-    files = scan(root, args.ignore, exclude_paths={baseline_path, baseline_path.with_name(baseline_path.name + ".tmp")})
-    save(build(root, files, args.ignore, key), baseline_path)
+    files = scan(root, args.ignore, exclude_paths=_excluded(baseline_path))
+    save(build(root, files, args.ignore, key, args.diff), baseline_path)
     print(f"Trusted baseline of {plural(len(files), 'file')} saved to {baseline_path}, signed with the key at {key_path}.")
+    if args.diff:
+        store_dir = contents.store_dir_for(baseline_path)
+        n = contents.snapshot(contents.ContentStore(store_dir), root, files, args.diff)
+        print(f"Kept trusted copies of {plural(n, 'text file')} for diffs, in {store_dir} (readable only by you). "
+              "They may contain secrets: keep that folder private.")
     if created:
         print("A new secret key was created. Keep it private and off the watched machine's shared folders.")
     if _is_inside(baseline_path, root):
@@ -102,8 +120,23 @@ def _load(args):
     root = Path(data["root"])
     if not root.is_dir():
         raise BaselineError(f"The watched folder {root} no longer exists.")
-    current = scan(root, data["ignore"], exclude_paths={baseline_path, baseline_path.with_name(baseline_path.name + ".tmp")})
+    current = scan(root, data["ignore"], exclude_paths=_excluded(baseline_path))
     return data, root, baseline_path, key_path, current
+
+
+def _differ(data: dict, root: Path, baseline_path: Path):
+    """(path, trusted sha256) -> diff lines, or None. Only for files opted in with --diff."""
+    patterns = data.get("diff", [])
+    store = contents.ContentStore(contents.store_dir_for(baseline_path))
+    return lambda rel, sha: contents.diff_lines(store, root, rel, sha, patterns)
+
+
+def _attach_diffs(report: Report, data: dict, root: Path, baseline_path: Path) -> None:
+    differ = _differ(data, root, baseline_path)
+    trusted = data["files"]
+    for c in report.changes:
+        if c.kind == "modified" and c.path in trusted:
+            c.diff = differ(c.path, trusted[c.path].get("sha256"))
 
 
 def _dispatcher(args, root: str):
@@ -111,7 +144,8 @@ def _dispatcher(args, root: str):
     if not getattr(args, "alert", None):
         return None
     sinks = alerting.sinks_from_env(args.alert)
-    return alerting.Dispatcher(sinks, root, window=getattr(args, "alert_window", 10.0))
+    return alerting.Dispatcher(sinks, root, window=getattr(args, "alert_window", 10.0),
+                               include_diffs=getattr(args, "alert_diffs", False))
 
 
 def cmd_check(args) -> int:
@@ -121,18 +155,19 @@ def cmd_check(args) -> int:
         print(exc)
         return 2
     try:
-        data, root, _, _, current = _load(args)
+        data, root, baseline_path, _, current = _load(args)
     except BaselineError as exc:
         print(exc)
         if dispatcher and "TAMPER" in str(exc):
             dispatcher.send([watching.Event("tamper", args.baseline, str(exc).replace("TAMPER WARNING: ", "", 1), time.time())])
         return 2
     report = compare(entries(data), current)
+    _attach_diffs(report, data, root, baseline_path)
     _print_report(report, args.json)
     if dispatcher and not report.clean:
         dispatcher.root = str(root)
         now = time.time()
-        dispatcher.send([watching.Event(c.kind, c.path, c.detail, now) for c in report.changes])
+        dispatcher.send([watching.Event(c.kind, c.path, c.detail, now, c.diff) for c in report.changes])
     return 0 if report.clean else 1
 
 
@@ -166,13 +201,17 @@ def cmd_update(args) -> int:
     if report.clean:
         print("Nothing changed; the baseline is already up to date.")
         return 0
+    _attach_diffs(report, data, root, baseline_path)
     _print_report(report, as_json=False)
     if not args.yes:
         answer = input("\nAccept ALL of these changes as the new trusted state? Type 'yes': ").strip().lower()
         if answer != "yes":
             print("Not updated.")
             return 1
-    save(build(root, current, data["ignore"], load_key(key_path)), baseline_path)
+    patterns = data.get("diff", [])
+    save(build(root, current, data["ignore"], load_key(key_path), patterns), baseline_path)
+    if patterns:   # copies of the new trusted versions; old ones (and any old secrets in them) are deleted
+        contents.snapshot(contents.ContentStore(contents.store_dir_for(baseline_path)), root, current, patterns)
     print(f"Baseline updated and re-signed ({plural(len(current), 'file')}).")
     return 0
 
@@ -195,13 +234,15 @@ def cmd_watch(args) -> int:
             dispatcher.add(event)
         stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(event.time))
         if args.json:
-            print(json.dumps({"time": stamp, "kind": event.kind, "path": event.path, "detail": event.detail}), flush=True)
+            print(json.dumps({"time": stamp, "kind": event.kind, "path": event.path, "detail": event.detail,
+                              **({"diff": event.diff} if event.diff else {})}), flush=True)
         else:
             detail = f"  ({event.detail})" if event.detail else ""
             print(f"{stamp}  {EVENT_LABELS[event.kind]:<14} {event.path}{detail}", flush=True)
+            _print_diff(event.diff, indent=" " * 37)
 
-    excluded = {baseline_path, baseline_path.with_name(baseline_path.name + ".tmp")}
-    watcher = watching.Watcher(root, entries(data), data["ignore"], excluded, emit)
+    watcher = watching.Watcher(root, entries(data), data["ignore"], _excluded(baseline_path), emit,
+                               differ=_differ(data, root, baseline_path))
     guard = watching.BaselineGuard(baseline_path, lambda: load_verified(baseline_path, key))
     use_events = not args.poll and watching.watchdog_available()
     how = "instant change notifications" if use_events else f"a re-scan every {args.interval:g} s"
@@ -246,6 +287,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--ignore", action="append", default=[], metavar="PATTERN",
                    help="skip matching files, e.g. '*.log' or 'cache/' (repeatable)")
     p.add_argument("--force", action="store_true", help="overwrite an existing baseline")
+    p.add_argument("--diff", action="append", default=[], metavar="PATTERN",
+                   help="keep trusted copies of matching small text files, to show WHAT changed, "
+                        "e.g. '*.conf' or 'config/' (repeatable; copies may contain secrets)")
     common(p)
     p.set_defaults(func=cmd_init)
 
@@ -254,6 +298,8 @@ def main(argv: list[str] | None = None) -> int:
                        choices=["desktop", "discord", "slack", "webhook", "email"],
                        help="send alerts: desktop, discord, slack, webhook or email (repeatable; "
                             "secrets come from environment variables, see README)")
+        p.add_argument("--alert-diffs", action="store_true",
+                       help="include diffs in alerts (off by default: they reveal file contents)")
 
     p = sub.add_parser("check", help="compare the folder against the baseline")
     p.add_argument("--json", action="store_true", help="machine-readable output")

@@ -100,7 +100,7 @@ def scan(root: str | os.PathLike, ignore: list[str] | None = None,
         keep = []
         for d in sorted(dirnames):
             rel = rel_dir + d
-            if is_ignored(rel + "/x", ignore) or is_ignored(rel, ignore):
+            if is_ignored(rel + "/x", ignore) or is_ignored(rel, ignore) or (here / d) in excluded:
                 continue
             if (here / d).is_symlink():
                 results[rel] = describe(here / d)

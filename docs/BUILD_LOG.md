@@ -126,6 +126,31 @@ instead of sending them.
 
 **CI:** each job now has a 15-minute time limit, so a real hang fails fast instead of running for hours.
 
+## Step 9 (v0.4): Show what changed inside a file
+
+"`app.conf` was modified" becomes:
+
+```diff
+-listen=127.0.0.1
++listen=0.0.0.0
+```
+
+To show a diff you need a copy of the trusted version. Keeping copies creates new risks, so each one got a defence:
+
+| Risk | Defence |
+| --- | --- |
+| Config files hold passwords, and copies would duplicate them | Opt-in per pattern (`--diff '*.conf'`), small text files only, private folder (`0700`) and files (`0600`), git-ignored |
+| A diff shows the password on screen, in logs, in alerts | Values next to `password`, `secret`, `token`, `api_key`... are shown as `[REDACTED]` |
+| An attacker edits the stored copy so their change looks harmless | Copies are named by their SHA-256 and re-hashed before use; the signed baseline says which hash is trusted, so a tampered copy is refused |
+| An attacker quietly switches diffs off | The `--diff` patterns are part of the signed baseline |
+| Terminal escape codes in a file erase the malicious line from your screen | Control characters are shown as visible `\x1b...` markers, not obeyed |
+| Diffs leak file contents to Discord or email | Not included in alerts unless you add `--alert-diffs` |
+| Old copies keep old secrets forever | `update` deletes copies the new baseline no longer needs |
+
+**Tested** by attacking it: a config change including a new password (shown only as `[REDACTED]`), a backdoor line
+followed by escape codes meant to erase it (shown with visible `\x1b[1A\x1b[2K` markers), and an edited trusted copy
+(refused). 28 new tests, 98 in total.
+
 ## What I learned
 
 - A hash tells you *that* something changed; a signature tells you whether you can trust the record of what it was
@@ -133,6 +158,7 @@ instead of sending them.
 - Shortcuts like "skip unchanged timestamps" are exactly what an attacker exploits
 - Treat events as hints and verify against a trusted source: it's faster than polling and safer than trusting events
 - Every input an attacker controls (here, file names) must be treated as hostile wherever it ends up: a chat message, a command, an email header
+- Every feature that stores data (here, copies for diffs) creates something new to protect: decide who can read it, how it's verified, and when it's deleted
 
 ## Screenshots to capture for the post
 
@@ -140,4 +166,5 @@ instead of sending them.
 - [ ] The TAMPER WARNING after editing the baseline by hand
 - [ ] `fim watch` catching a simulated attack live (a screen recording works best)
 - [ ] A Discord alert for a simulated attack, including the harmless-looking malicious file name
+- [ ] A diff showing `listen=0.0.0.0` and `db_password=[REDACTED]`, and the visible escape-code markers
 - [ ] The Actions tab with every job green

@@ -12,6 +12,7 @@ class Change:
     kind: str   # "added", "deleted", "modified", "permissions", "type"
     path: str
     detail: str = ""
+    diff: list[str] | None = None
 
 
 @dataclass

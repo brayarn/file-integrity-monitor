@@ -36,13 +36,15 @@ class Event:
     path: str
     detail: str = ""
     time: float = 0.0
+    diff: list[str] | None = None
 
 
 class Watcher:
     """The decision logic, kept free of threads and OS events so it's easy to test."""
 
     def __init__(self, root: Path, baseline: dict[str, Entry], ignore: list[str],
-                 excluded: set[Path], emit: Callable[[Event], None], clock=time.time):
+                 excluded: set[Path], emit: Callable[[Event], None], clock=time.time,
+                 differ: Callable[[str, str | None], list[str] | None] | None = None):
         self.root = Path(root).resolve()
         self.baseline = baseline
         self.ignore = ignore
@@ -50,6 +52,7 @@ class Watcher:
         self.emit = emit
         self.clock = clock
         self.reported: dict[str, tuple] = {}   # path -> changes last reported for it
+        self.differ = differ                    # (path, trusted sha256) -> diff lines, or None
 
     # -- turning OS paths into baseline keys ---------------------------------
 
@@ -75,7 +78,10 @@ class Watcher:
         return keys
 
     def _skip(self, key: str) -> bool:
-        return (self.root / key) in self.excluded or is_ignored(key, self.ignore)
+        full = self.root / key
+        if full in self.excluded or any(parent in self.excluded for parent in full.parents):
+            return True
+        return is_ignored(key, self.ignore)
 
     # -- the core decision ----------------------------------------------------
 
@@ -89,7 +95,10 @@ class Watcher:
         now = self.clock()
         if changes:
             for c in changes:
-                self.emit(Event(c.kind, c.path, c.detail, now))
+                diff = None
+                if c.kind == "modified" and self.differ and key in self.baseline:
+                    diff = self.differ(key, self.baseline[key].sha256)
+                self.emit(Event(c.kind, c.path, c.detail, now, diff))
             self.reported[key] = signature
         else:
             self.emit(Event("restored", key, "back to its trusted state", now))
