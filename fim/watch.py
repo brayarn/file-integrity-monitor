@@ -1,0 +1,217 @@
+"""Live watching: report changes within seconds instead of waiting for `fim check`.
+
+How it works:
+- Change notifications from the operating system (via the optional `watchdog`
+  package) say WHICH paths might have changed. They are only hints: each one is
+  re-checked by hashing the file and comparing it with the SIGNED baseline.
+  Editors save files in odd ways (temporary files, renames), so trusting
+  events alone would cause false alarms, and events can also be lost.
+- Without watchdog, the folder is simply re-scanned every few seconds.
+- A full re-scan also runs every few minutes as a safety net, because
+  operating systems drop events when they're overwhelmed.
+- Each change is reported once. If a file goes back to its trusted state,
+  that's reported too ("RESTORED").
+- The baseline file itself is watched: if anyone edits it while we run, we
+  raise a tamper alert and keep using the trusted copy we loaded at startup.
+"""
+
+from __future__ import annotations
+
+import os
+import queue
+import threading
+import time
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from pathlib import Path
+
+from .compare import Change, compare
+from .scanner import Entry, describe, is_ignored, scan
+
+
+@dataclass
+class Event:
+    """Something worth telling the user about."""
+    kind: str          # a Change kind, or "restored", "tamper", "info"
+    path: str
+    detail: str = ""
+    time: float = 0.0
+
+
+class Watcher:
+    """The decision logic, kept free of threads and OS events so it's easy to test."""
+
+    def __init__(self, root: Path, baseline: dict[str, Entry], ignore: list[str],
+                 excluded: set[Path], emit: Callable[[Event], None], clock=time.time):
+        self.root = Path(root).resolve()
+        self.baseline = baseline
+        self.ignore = ignore
+        self.excluded = {Path(p).resolve() for p in excluded}
+        self.emit = emit
+        self.clock = clock
+        self.reported: dict[str, tuple] = {}   # path -> changes last reported for it
+
+    # -- turning OS paths into baseline keys ---------------------------------
+
+    def to_rel(self, path: str | os.PathLike) -> str | None:
+        p = Path(path)
+        for candidate in (p, Path(os.path.realpath(p.parent)) / p.name):
+            try:
+                rel = candidate.relative_to(self.root).as_posix()
+                return None if rel == "." else rel
+            except ValueError:
+                continue
+        return None
+
+    def _keys_for(self, rel: str) -> set[str]:
+        """A path that changed, plus everything the baseline or disk has inside it (for folders)."""
+        keys = {rel}
+        prefix = rel + "/"
+        keys |= {k for k in self.baseline if k.startswith(prefix)}
+        keys |= {k for k in self.reported if k.startswith(prefix)}
+        full = self.root / rel
+        if full.is_dir() and not full.is_symlink():
+            keys |= {prefix + k for k in scan(full, [], self.excluded)}
+        return keys
+
+    def _skip(self, key: str) -> bool:
+        return (self.root / key) in self.excluded or is_ignored(key, self.ignore)
+
+    # -- the core decision ----------------------------------------------------
+
+    def _settle(self, key: str, current: Entry | None) -> None:
+        before = {key: self.baseline[key]} if key in self.baseline else {}
+        after = {key: current} if current is not None else {}
+        changes = compare(before, after).changes
+        signature = tuple((c.kind, c.detail) for c in changes)
+        if signature == self.reported.get(key, ()):
+            return                                   # nothing new to say about this path
+        now = self.clock()
+        if changes:
+            for c in changes:
+                self.emit(Event(c.kind, c.path, c.detail, now))
+            self.reported[key] = signature
+        else:
+            self.emit(Event("restored", key, "back to its trusted state", now))
+            self.reported.pop(key, None)
+
+    def check_paths(self, paths: Iterable[str | os.PathLike]) -> None:
+        """Re-check specific paths (from OS events)."""
+        keys: set[str] = set()
+        for p in paths:
+            rel = self.to_rel(p)
+            if rel:
+                keys |= self._keys_for(rel)
+        for key in sorted(keys):
+            if self._skip(key):
+                continue
+            full = self.root / key
+            current = describe(full) if os.path.lexists(full) and not (full.is_dir() and not full.is_symlink()) else None
+            self._settle(key, current)
+
+    def full_rescan(self) -> None:
+        current = scan(self.root, self.ignore, self.excluded)
+        for key in sorted(self.baseline.keys() | current.keys() | self.reported.keys()):
+            if not self._skip(key):
+                self._settle(key, current.get(key))
+
+
+class BaselineGuard:
+    """Notices if the baseline file is edited while we're watching."""
+
+    def __init__(self, path: Path, verify: Callable[[], None]):
+        self.path = path
+        self.verify = verify
+        self.stamp = self._stamp()
+        self.alerted = False
+
+    def _stamp(self):
+        try:
+            st = os.stat(self.path)
+            return (st.st_size, st.st_mtime_ns)
+        except OSError:
+            return None
+
+    def poll(self, emit: Callable[[Event], None], clock=time.time) -> None:
+        stamp = self._stamp()
+        if stamp == self.stamp:
+            return
+        self.stamp = stamp
+        try:
+            self.verify()
+            if self.alerted:
+                emit(Event("info", str(self.path), "baseline signature is valid again", clock()))
+                self.alerted = False
+        except Exception as exc:  # noqa: BLE001  any failure here means "can't trust it"
+            if not self.alerted:
+                reason = str(exc).replace("TAMPER WARNING: ", "", 1)
+                emit(Event("tamper", str(self.path),
+                           f"{reason} Still watching with the trusted copy loaded at startup.", clock()))
+                self.alerted = True
+
+
+def watchdog_available() -> bool:
+    try:
+        import watchdog  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def run(watcher: Watcher, guard: BaselineGuard | None, stop: threading.Event,
+        use_watchdog: bool = True, interval: float = 2.0, rescan_every: float = 300.0,
+        debounce: float = 0.5) -> str:
+    """Watch until `stop` is set. Returns which mode was used."""
+    watcher.full_rescan()          # report anything that changed before we started
+    events: queue.Queue[str] = queue.Queue()
+    observer = None
+    mode = "polling"
+    if use_watchdog and watchdog_available():
+        from watchdog.events import FileSystemEventHandler
+        from watchdog.observers import Observer
+
+        class Handler(FileSystemEventHandler):
+            def on_any_event(self, event):
+                if event.event_type in ("opened", "closed_no_write"):
+                    return  # reading a file isn't a change
+                events.put(event.src_path)
+                dest = getattr(event, "dest_path", "")
+                if dest:
+                    events.put(dest)
+
+        observer = Observer()
+        observer.schedule(Handler(), str(watcher.root), recursive=True)
+        observer.start()
+        mode = "events"
+
+    last_full = time.monotonic()
+    try:
+        while not stop.is_set():
+            if observer:
+                try:
+                    first = events.get(timeout=0.2)
+                except queue.Empty:
+                    first = None
+                if first is not None:
+                    stop.wait(debounce)            # let a burst of events (an editor's save) finish
+                    batch = {first}
+                    while True:
+                        try:
+                            batch.add(events.get_nowait())
+                        except queue.Empty:
+                            break
+                    watcher.check_paths(batch)
+                if time.monotonic() - last_full >= rescan_every:
+                    watcher.full_rescan()
+                    last_full = time.monotonic()
+            else:
+                stop.wait(interval)
+                if not stop.is_set():
+                    watcher.full_rescan()
+            if guard:
+                guard.poll(watcher.emit, watcher.clock)
+    finally:
+        if observer:
+            observer.stop()
+            observer.join(timeout=5)
+    return mode

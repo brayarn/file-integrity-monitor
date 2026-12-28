@@ -40,3 +40,14 @@ jobs:
           python -m fim check -b "$RUNNER_TEMP/baseline.json" && exit 1 || test $? -eq 1
           python -c "import json,sys; p=sys.argv[1]; d=json.load(open(p)); d['files']['index.html']['sha256']='0'*64; json.dump(d,open(p,'w'))" "$RUNNER_TEMP/baseline.json"
           python -m fim check -b "$RUNNER_TEMP/baseline.json" && exit 1 || test $? -eq 2
+
+  without-watchdog:
+    name: Zero dependencies (polling fallback, no watchdog)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - run: pip install pytest
+      - run: python -m pytest -v

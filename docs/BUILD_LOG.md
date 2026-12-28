@@ -75,14 +75,43 @@ becomes `debug=false\r\n`: one extra, invisible byte. The fingerprint of that ex
 **Lesson:** hashing compares bytes, not what text looks like. Two files can look identical and still differ.
 This is also why CI runs on Windows, macOS and Linux: I'd never have seen this on Linux alone.
 
+## Step 7 (v0.2): Live watching
+
+`fim check` only finds changes when someone runs it. `fim watch` reports them within about a second.
+
+**Design:**
+
+- **Operating-system change notifications** (via the optional `watchdog` package) say *which* paths might have
+  changed. They're treated as **hints only**: each one is confirmed by re-hashing the file and comparing it with the
+  signed baseline. Editors save in odd ways (write a temp file, then rename it over the original), so trusting raw
+  events would cause false alarms
+- **Debouncing:** events are collected for half a second, so a burst from one save becomes one check
+- **Safety-net full re-scan every 5 minutes:** operating systems drop notifications when they're overwhelmed
+- **Zero-install fallback:** without watchdog, it re-scans every 2 seconds
+- **Report once, then RESTORED:** the watcher remembers what it already reported, so a change isn't repeated on
+  every event, and putting a file back is reported too
+- **Watching the watcher:** if the baseline file is edited mid-watch, its signature is re-checked. On failure you
+  get a TAMPER WARNING, and the watcher keeps using the trusted copy it loaded at startup instead of the edited one
+
+**Tested with a simulated attack**, live: a config change, a dropped web shell, a setuid script, a deleted page,
+the config being put back, the baseline being edited, and a file in a brand-new folder. Every step was reported
+within about a second, in order.
+
+The decision logic lives in a `Watcher` class with no threads or OS events, so most tests are fast and exact.
+One test uses **real** operating-system events, and CI runs it on Linux, Windows and macOS. A separate CI job runs
+without watchdog to prove the fallback works. I ran the timing-sensitive tests 10 times in a row and four at once
+under load before shipping.
+
 ## What I learned
 
 - A hash tells you *that* something changed; a signature tells you whether you can trust the record of what it was
 - Attackers attack the monitoring too, so design for "what if they edit the baseline?" from the start
 - Shortcuts like "skip unchanged timestamps" are exactly what an attacker exploits
+- Treat events as hints and verify against a trusted source: it's faster than polling and safer than trusting events
 
 ## Screenshots to capture for the post
 
 - [ ] `fim check` catching a modified file, a deleted file, a new `backdoor.php` and a RISKY permission change
 - [ ] The TAMPER WARNING after editing the baseline by hand
+- [ ] `fim watch` catching a simulated attack live (a screen recording works best)
 - [ ] The Actions tab with every job green

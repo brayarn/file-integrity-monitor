@@ -1,0 +1,1 @@
+watchdog>=4  # optional: instant change notifications for "fim watch"

@@ -25,6 +25,7 @@ ADDED         backdoor.php  (file)
 2. **`fim check`** fingerprints everything again and compares. Change one byte of a file and its fingerprint is
    completely different.
 3. **`fim update`** accepts the current state as the new trusted baseline, after you've reviewed the changes.
+4. **`fim watch`** reports changes live, within about a second of them happening.
 
 ### The part most tutorials skip: protecting the baseline
 
@@ -52,7 +53,8 @@ The tool refuses to put the key inside the watched folder, and creates it readab
 
 ### Requirements
 
-- Python 3.10 or newer ([download](https://www.python.org/downloads/)). No other packages needed
+- Python 3.10 or newer ([download](https://www.python.org/downloads/)). No other packages needed; `watchdog` is
+  optional, for instant live watching (`pip install -r requirements.txt`)
 
 ### 1. Get the code
 
@@ -87,7 +89,34 @@ python -m fim check
 Open `fim-baseline.json` in a text editor, change one character of any `sha256` value, save, and run
 `python -m fim check` again. You'll get a **TAMPER WARNING** instead of a result.
 
-### 5. Accept real changes
+### 5. Watch live
+
+```bash
+pip install watchdog          # optional, for instant detection
+python -m fim watch
+```
+
+Leave it running and, in another terminal, change files in `demo-site`. Each change appears within about a second:
+
+```text
+Watching demo-site using instant change notifications. Press Ctrl+C to stop.
+2026-12-28 13:06:12  MODIFIED       config/app.conf  (12 -> 11 bytes)
+2026-12-28 13:06:13  ADDED          shell.php  (file)
+2026-12-28 13:06:15  PERMISSIONS    run.sh  (0o644 -> 0o4777  [RISKY: now setuid, now writable by anyone])
+2026-12-28 13:06:18  RESTORED       config/app.conf  (back to its trusted state)
+2026-12-28 13:06:19  TAMPER WARNING baseline.json  (the signature doesn't match... Still watching with the trusted copy)
+```
+
+- **Change notifications are only hints.** Every reported change is confirmed by re-hashing the file and comparing
+  it with the signed baseline, so an editor's temporary files and renames don't cause false alarms
+- **Without watchdog** it re-scans every 2 seconds (`--interval`). No installs needed
+- **A full re-scan every 5 minutes** (`--rescan`) catches anything the operating system's notifications missed
+- **Each change is reported once.** Putting a file back is reported as RESTORED
+- **The baseline is watched too.** If it's edited while the watcher runs, you get a TAMPER WARNING and the watcher
+  keeps using the trusted copy it loaded at startup
+- `--json` prints one JSON object per line, for other tools
+
+### 6. Accept real changes
 
 ```bash
 python -m fim update          # shows the changes and asks you to type 'yes'
@@ -98,7 +127,8 @@ python -m fim update          # shows the changes and asks you to type 'yes'
 | Command or option | What it does |
 | --- | --- |
 | `init FOLDER --ignore '*.log' --ignore 'cache/'` | Skip files or folders that change all the time |
-| `check --json` | Machine-readable output |
+| `check --json`, `watch --json` | Machine-readable output |
+| `watch --poll --interval 5` | Re-scan every 5 seconds instead of using change notifications |
 | `-b FILE` | Use a baseline somewhere other than `./fim-baseline.json` |
 | `--key FILE`, or `FIM_KEY_FILE` | Use a key somewhere other than your user config folder |
 
@@ -113,7 +143,7 @@ python -m pytest -v
 ```
 
 Every push runs the tests on Python 3.10–3.14 across Linux, Windows and macOS, plus an end-to-end demo that
-tampers with a baseline and expects the warning.
+tampers with a baseline and expects the warning, and a run without `watchdog` to prove the fallback works.
 
 ## Project structure
 
@@ -123,14 +153,17 @@ file-integrity-monitor/
 │   ├── scanner.py     # walk a folder, fingerprint files safely
 │   ├── baseline.py    # signed baseline: HMAC key, save, verify
 │   ├── compare.py     # what changed, and which permission changes are risky
+│   ├── watch.py       # live watching: OS events or polling, re-verified against the baseline
 │   └── cli.py         # init / check / update
-├── tests/test_fim.py  # every change type, every tamper attempt
+├── tests/
+│   ├── test_fim.py    # every change type, every tamper attempt
+│   └── test_watch.py  # live watching, including real OS change events
 └── docs/BUILD_LOG.md  # step-by-step build notes
 ```
 
 ## Limitations and next steps
 
-- It checks when you run it. Live watching and alerts come in the next versions
+- Changes are shown in the terminal. Alerts (desktop, Discord, email) come in the next version
 - If an attacker gets your **key** too, they can re-sign the baseline. For real protection keep the key, or the
   whole baseline, on a different machine
 - One folder per baseline. Use several baselines (`-b`) to watch several folders

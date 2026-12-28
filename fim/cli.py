@@ -3,6 +3,7 @@
     python -m fim init FOLDER          take a trusted snapshot of FOLDER
     python -m fim check                compare FOLDER against the snapshot
     python -m fim update               accept the current state as the new trusted snapshot
+    python -m fim watch                report changes live, as they happen (Ctrl+C to stop)
 
 Exit codes (handy for scripts and scheduled jobs):
     0  nothing changed
@@ -15,12 +16,15 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import threading
+import time
 from pathlib import Path
 
 from . import __version__
 from .baseline import BaselineError, build, default_key_path, entries, load_key, load_or_create_key, load_verified, save
 from .compare import Report, compare
 from .scanner import scan
+from . import watch as watching
 
 DEFAULT_BASELINE = "fim-baseline.json"
 
@@ -32,6 +36,7 @@ LABELS = {
     "modified": "MODIFIED", "type": "TYPE CHANGED", "permissions": "PERMISSIONS",
     "deleted": "DELETED", "added": "ADDED",
 }
+EVENT_LABELS = {**LABELS, "restored": "RESTORED", "tamper": "TAMPER WARNING", "info": "INFO"}
 
 
 def _is_inside(path: Path, root: Path) -> bool:
@@ -130,6 +135,42 @@ def cmd_update(args) -> int:
     return 0
 
 
+def cmd_watch(args) -> int:
+    try:
+        data, root, baseline_path, key_path, _ = _load(args)
+    except BaselineError as exc:
+        print(exc)
+        return 2
+    key = load_key(key_path)
+
+    def emit(event: watching.Event) -> None:
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(event.time))
+        if args.json:
+            print(json.dumps({"time": stamp, "kind": event.kind, "path": event.path, "detail": event.detail}), flush=True)
+        else:
+            detail = f"  ({event.detail})" if event.detail else ""
+            print(f"{stamp}  {EVENT_LABELS[event.kind]:<14} {event.path}{detail}", flush=True)
+
+    excluded = {baseline_path, baseline_path.with_name(baseline_path.name + ".tmp")}
+    watcher = watching.Watcher(root, entries(data), data["ignore"], excluded, emit)
+    guard = watching.BaselineGuard(baseline_path, lambda: load_verified(baseline_path, key))
+    use_events = not args.poll and watching.watchdog_available()
+    how = "instant change notifications" if use_events else f"a re-scan every {args.interval:g} s"
+    if not args.json:
+        print(f"Watching {root} using {how}. Press Ctrl+C to stop.", flush=True)
+        if not args.poll and not use_events:
+            print("Tip: pip install watchdog for instant detection instead of re-scanning.", flush=True)
+    stop = threading.Event()
+    try:
+        watching.run(watcher, guard, stop, use_watchdog=use_events, interval=args.interval,
+                     rescan_every=args.rescan)
+    except KeyboardInterrupt:
+        stop.set()
+        if not args.json:
+            print("\nStopped watching.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -162,7 +203,18 @@ def main(argv: list[str] | None = None) -> int:
     common(p)
     p.set_defaults(func=cmd_update)
 
+    p = sub.add_parser("watch", help="report changes live, as they happen")
+    p.add_argument("--poll", action="store_true", help="re-scan on a timer instead of using change notifications")
+    p.add_argument("--interval", type=float, default=2.0, help="seconds between re-scans when polling (default 2)")
+    p.add_argument("--rescan", type=float, default=300.0,
+                   help="seconds between safety-net full re-scans in notification mode (default 300)")
+    p.add_argument("--json", action="store_true", help="one JSON object per line, for other tools")
+    common(p)
+    p.set_defaults(func=cmd_watch)
+
     args = parser.parse_args(argv)
+    if getattr(args, "interval", 1) <= 0 or getattr(args, "rescan", 1) <= 0:
+        parser.error("--interval and --rescan must be positive")
     return args.func(args)
 
 
