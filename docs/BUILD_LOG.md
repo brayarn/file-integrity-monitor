@@ -184,6 +184,24 @@ an answer. A proposal approves nothing, so it shouldn't ask. Fixed, with a regre
 `cryptography` is optional. Without it, everything else still works and the 23 public-key tests are skipped. CI
 checks both cases. 121 tests in total.
 
+## v0.5.1: macOS jobs cancelled with no error
+
+The Python 3.14 macOS job kept being cancelled after a while, with no error message. There are two possible causes,
+which need different fixes:
+
+1. **GitHub had no free Mac machine.** Its macOS runners are often short of capacity, and a job that waits too long
+   is cancelled before any step runs. Not a bug in the code.
+2. **A test hung** until the 15-minute job limit killed it, which also leaves no error message.
+
+Changes that make the next failure explain itself:
+
+- `pytest.ini` sets `faulthandler_timeout = 120`: if any single test runs longer than 2 minutes, Python prints what
+  every thread is doing. A hang becomes a readable stack trace in the CI log instead of a silent cancel
+- The macOS job is marked optional (`continue-on-error`), so GitHub's Mac shortages don't turn the whole run red.
+  Linux and Windows remain required
+
+**Lesson:** when a failure leaves no evidence, the first fix is to make it leave evidence next time.
+
 ## What I learned
 
 - A hash tells you *that* something changed; a signature tells you whether you can trust the record of what it was

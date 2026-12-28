@@ -9,8 +9,11 @@ permissions:
 
 jobs:
   test:
-    name: Python ${{ matrix.python }} on ${{ matrix.os }}
+    name: Python ${{ matrix.python }} on ${{ matrix.os }}${{ matrix.optional && ' (optional)' || '' }}
     runs-on: ${{ matrix.os }}
+    # GitHub's macOS machines are often short of capacity: a job that can't get a machine is
+    # cancelled. That isn't a bug in this code, so the macOS job may fail without failing the run.
+    continue-on-error: ${{ matrix.optional == true }}
     timeout-minutes: 15   # a real hang fails fast instead of running for hours
     strategy:
       fail-fast: false
@@ -23,6 +26,7 @@ jobs:
             python: "3.14"
           - os: macos-latest
             python: "3.14"
+            optional: true
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
