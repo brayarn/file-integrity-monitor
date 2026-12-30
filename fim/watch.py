@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .compare import Change, compare
-from .scanner import Entry, describe, is_ignored, scan
+from .scanner import Entry, describe, expand_targets, is_ignored, scan, scan_targets, target_keys, within
 
 
 @dataclass
@@ -45,8 +45,11 @@ class Watcher:
 
     def __init__(self, root: Path, baseline: dict[str, Entry], ignore: list[str],
                  excluded: set[Path], emit: Callable[[Event], None], clock=time.time,
-                 differ: Callable[[str, str | None], list[str] | None] | None = None, rules=None):
-        self.root = Path(root).resolve()
+                 differ: Callable[[str, str | None], list[str] | None] | None = None, rules=None,
+                 targets: list[str] | None = None):
+        self.targets = list(targets or [])      # several folders/files in one baseline (root = their common parent)
+        self.root = Path(os.path.abspath(root)) if self.targets else Path(root).resolve()
+        self.target_keys = target_keys(self.root, self.targets) if self.targets else None
         self.baseline = baseline
         self.ignore = ignore
         self.excluded = {Path(p).resolve() for p in excluded}
@@ -79,7 +82,14 @@ class Watcher:
             keys |= {prefix + k for k in scan(full, [], self.excluded)}
         return keys
 
+    def scan_all(self) -> dict[str, Entry]:
+        if self.targets:
+            return scan_targets(self.root, self.targets, self.ignore, self.excluded)
+        return scan(self.root, self.ignore, self.excluded)
+
     def _skip(self, key: str) -> bool:
+        if self.target_keys is not None and not within(key, self.target_keys):
+            return True                                # e.g. a file next to a watched single file
         full = self.root / key
         if full in self.excluded or any(parent in self.excluded for parent in full.parents):
             return True
@@ -121,7 +131,9 @@ class Watcher:
             self._settle(key, current)
 
     def full_rescan(self) -> None:
-        current = scan(self.root, self.ignore, self.excluded)
+        if self.targets:
+            self.target_keys = target_keys(self.root, self.targets)   # picks up new matches, e.g. a new /home/*/.ssh
+        current = self.scan_all()
         for key in sorted(self.baseline.keys() | current.keys() | self.reported.keys()):
             if not self._skip(key):
                 self._settle(key, current.get(key))
@@ -161,6 +173,19 @@ class BaselineGuard:
                 self.alerted = True
 
 
+def watch_points(watcher: Watcher) -> list[tuple[Path, bool]]:
+    """Where to ask the OS for change notifications. With several targets, never the whole root (often /):
+    folders recursively, and for a single file its folder, non-recursively (other files there are skipped)."""
+    if not watcher.targets:
+        return [(watcher.root, True)]
+    points: list[tuple[Path, bool]] = []
+    for p in expand_targets(watcher.targets):
+        point = (p, True) if p.is_dir() and not p.is_symlink() else (p.parent, False)
+        if point not in points:
+            points.append(point)
+    return points
+
+
 def watchdog_available() -> bool:
     try:
         import watchdog  # noqa: F401
@@ -194,7 +219,11 @@ def run(watcher: Watcher, guard: BaselineGuard | None, stop: threading.Event,
                     events.put(dest)
 
         observer = Observer()
-        observer.schedule(Handler(), str(watcher.root), recursive=True)
+        for path, recursive in watch_points(watcher):
+            try:
+                observer.schedule(Handler(), str(path), recursive=recursive)
+            except OSError:
+                pass       # unreadable or vanished: the full re-scan still covers it
         observer.start()
         mode = "events"
 

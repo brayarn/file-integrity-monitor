@@ -328,6 +328,36 @@ otherwise (GitHub's runners aren't root). The suite also ran as a normal user.
 **Post idea:** "Can you spot the malware?" Show a listing with `invoice.pdf.php` and `reportexe.pdf`, then the
 report flagging both.
 
+## Step 16 (v0.11): Several targets per baseline, and profiles
+
+**What:** `fim init /srv/a /srv/b /etc/nginx/nginx.conf` watches several folders and files in one signed
+baseline, with wildcards such as `/home/*/.ssh` expanded on every check. Three profiles choose the targets, the
+noise to skip and the severity rules: `linux-system`, `windows-startup` and `wordpress`.
+
+**Design choice:** the baseline's root becomes the targets' common parent (often `/`), and file keys stay relative
+to it. Rules, diffs, reports and the signature format all work unchanged, and old single-folder baselines are
+byte-for-byte the same. Only the targets are scanned, and live watching asks the OS for notifications on the
+targets alone, never on all of `/`.
+
+**Security choices:**
+- **The target list is signed:** removing `/etc/cron.d` from it to stop it being watched is a TAMPER WARNING, and
+  `fim sign` warns if a proposal changes it
+- **The key check looks at the targets,** not the root, so a key elsewhere on `/` is fine but a key inside a
+  watched folder is still refused
+- **Targets that are links are recorded, never followed**
+- **Profiles never diff files holding secrets** (`/etc/shadow`, `wp-config.php`)
+
+**Choosing what's critical** meant asking where attackers hide persistence: `/etc/ld.so.preload`, cron, systemd,
+PAM, `sudoers`, SSH keys; Startup folders and scheduled tasks; WordPress `mu-plugins`, which load on every page and
+don't appear in the normal plugin list. Rule order mattered too: patterns also match file names and `*` crosses
+folders, so `wp-*.php` caught every plugin file until the plugin rules moved before the core rules.
+
+**Tested on a real Linux system:** 3,640 files fingerprinted in 7 seconds. A simulated attack (a second root
+account, a cron job, `ld.so.preload`, an SSH key, a hosts hijack and a modified `/usr/bin/ls`) was caught in full,
+and everything was put back.
+
+**Post idea:** "Where attackers hide on Linux, and how to watch every spot," with the simulated attack as proof.
+
 ## What I learned
 
 - A hash tells you *that* something changed; a signature tells you whether you can trust the record of what it was
@@ -343,6 +373,7 @@ report flagging both.
 - Output is attack surface too: anything shown in a browser needs escaping, and a second layer for the day escaping fails
 - A monitor can't report its own death: the alarm for "monitoring stopped" has to live somewhere else
 - Check every output path for attacker input: three were safe and the fourth, the plain terminal, wasn't
+- What to watch is a security decision in itself: start from where attackers persist, not from what's easy to scan
 
 ## Screenshots to capture for the post
 
@@ -356,4 +387,5 @@ report flagging both.
 - [ ] The HTML report, with a hostile file name shown harmlessly as text
 - [ ] A healthchecks.io "down" alert after stopping the scheduled check, and a MONITOR GAP line
 - [ ] `ls` showing a harmless-looking listing, then `fim check` flagging the disguised names and the owner change
+- [ ] `fim init --profile linux-system` and the simulated persistence attack it caught
 - [ ] The Actions tab with every job green

@@ -33,6 +33,8 @@ from . import schedule as scheduling
 from . import severity as sev
 from . import report as reporting
 from . import heartbeat as beats
+from . import profiles as profiling
+from .scanner import common_root, expand_targets, scan_targets
 from .baseline import (FORMAT, BaselineError, build, default_key_path, entries, load_key, load_or_create_key,
                        load_verified, make_body, read_json, save, sign_body, signature_alg)
 
@@ -139,15 +141,67 @@ def _write_proposal(body: dict, path: Path) -> None:
                     encoding="utf-8")
 
 
+def _scan(data: dict, root: Path, excluded: set) -> dict:
+    if data.get("targets"):
+        return scan_targets(root, data["targets"], data["ignore"], excluded)
+    return scan(root, data["ignore"], exclude_paths=excluded)
+
+
+def _watched_paths(root: Path, targets: list[str] | None) -> list[Path]:
+    return expand_targets(targets) if targets else [root]
+
+
+def _inside_any(path: Path, places: list[Path]) -> bool:
+    return any(path.resolve() == p.resolve() or _is_inside(path, p) for p in places)
+
+
+def _plan(args):
+    """Work out (root, targets or None, ignore, severity, diff, profile) from the targets and --profile."""
+    ignore, severity, diff = list(args.ignore), list(args.severity), list(args.diff)
+    given = [os.path.expanduser(t) for t in args.targets]
+    profile = None
+    if args.profile:
+        profile = profiling.get(args.profile)
+        profiling.check_platform(profile)
+        ignore = list(profile.ignore) + ignore
+        severity = severity + list(profile.severity)        # your rules first: the first match wins
+        diff = list(profile.diff) + diff
+        if profile.targets:
+            given = [profiling.expand(t) for t in profile.targets] + given
+        elif len(given) != 1:
+            raise profiling.ProfileError(f"The {profile.name} profile needs the site's folder: "
+                                         f"fim init --profile {profile.name} /path/to/site")
+    if not given:
+        raise profiling.ProfileError("Say what to watch: fim init FOLDER, several folders or files, or --profile NAME "
+                                     "(see 'fim profiles').")
+    single = len(given) == 1 and os.path.isdir(given[0]) and not set("*?[") & set(given[0]) \
+        and not (profile and profile.targets)
+    if single:
+        return Path(given[0]).resolve(), None, ignore, severity, diff, profile
+    targets = [os.path.abspath(t) for t in given]
+    try:
+        root = common_root(targets)
+    except ValueError as exc:
+        raise profiling.ProfileError(str(exc)) from None
+    if not expand_targets(targets):
+        raise profiling.ProfileError("None of those targets exist.")
+    return root, targets, ignore, severity, diff, profile
+
+
 def cmd_init(args) -> int:
-    root = Path(args.folder).resolve()
+    try:
+        root, targets, args.ignore, args.severity, args.diff, profile = _plan(args)
+    except profiling.ProfileError as exc:
+        print(exc)
+        return 2
     if not root.is_dir():
         print(f"{root} is not a folder.")
         return 2
+    watched = _watched_paths(root, targets)
     baseline_path = Path(args.baseline).resolve()
     sign_path = _sign_with_path(args)
     key_path = sign_path or (Path(args.key).expanduser() if args.key else default_key_path())
-    if not args.propose and _is_inside(key_path, root):
+    if not args.propose and _inside_any(key_path, watched):
         print(f"Refusing: the key {key_path} is inside the watched folder. Anyone who can change the files "
               "could then re-sign the baseline. Keep the key somewhere else (see --key or --sign-with).")
         return 2
@@ -160,20 +214,29 @@ def cmd_init(args) -> int:
     except (pubkey.PublicKeyError, sev.SeverityError) as exc:
         print(exc)
         return 2
-    files = scan(root, args.ignore, exclude_paths=_excluded(baseline_path))
+    files = _scan({"targets": targets, "ignore": args.ignore}, root, _excluded(baseline_path))
+    if targets:
+        missing = [t for t in targets if not expand_targets([t])]
+        print(f"Watching {plural(len(targets) - len(missing), 'target')} under {root}"
+              + (f" ({len(missing)} not found, or not readable as this user; watched in case they appear: "
+                 f"{', '.join(missing[:5])}{' ...' if len(missing) > 5 else ''})" if missing else "") + ".")
+    unreadable = sum(1 for e in files.values() if e.type == "unreadable")
+    if unreadable:
+        print(f"Warning: {plural(unreadable, 'file')} couldn't be read, so only their existence is recorded. "
+              "Run as root/Administrator to fingerprint them.")
     created = False
     if args.propose:
-        _write_proposal(make_body(root, files, args.ignore, args.diff, args.severity), Path(args.propose))
+        _write_proposal(make_body(root, files, args.ignore, args.diff, args.severity, targets), Path(args.propose))
         print(f"Proposed baseline of {plural(len(files), 'file')} written to {args.propose}. It is NOT trusted yet: "
               f"copy it to the machine with your private key and run 'fim sign {Path(args.propose).name} "
               f"--sign-with YOUR.key -o {baseline_path.name}', then copy the signed baseline back to {baseline_path}.")
     elif signer:
-        save(build(root, files, args.ignore, signer, args.diff, args.severity), baseline_path)
+        save(build(root, files, args.ignore, signer, args.diff, args.severity, targets), baseline_path)
         print(f"Trusted baseline of {plural(len(files), 'file')} saved to {baseline_path}, signed with the "
               f"private key {signer.key_id}. The watched machine only needs the public key (--verify-with).")
     else:
         key, created = load_or_create_key(key_path)
-        save(build(root, files, args.ignore, key, args.diff, args.severity), baseline_path)
+        save(build(root, files, args.ignore, key, args.diff, args.severity, targets), baseline_path)
         print(f"Trusted baseline of {plural(len(files), 'file')} saved to {baseline_path}, signed with the key at {key_path}.")
     if args.diff:
         store_dir = contents.store_dir_for(baseline_path)
@@ -182,7 +245,10 @@ def cmd_init(args) -> int:
               "They may contain secrets: keep that folder private.")
     if created:
         print("A new secret key was created. Keep it private and off the watched machine's shared folders.")
-    if _is_inside(baseline_path, root):
+    if profile:
+        for n in profile.notes:
+            print(f"Note: {n}")
+    if _inside_any(baseline_path, watched):
         print("Note: the baseline is inside the watched folder. It's excluded from scans and protected by its "
               "signature, but keeping it elsewhere (or on another machine) is even safer.")
     return 0
@@ -216,7 +282,10 @@ def _load(args, extra_exclude: set | None = None):
     root = Path(data["root"])
     if not root.is_dir():
         raise BaselineError(f"The watched folder {root} no longer exists.")
-    current = scan(root, data["ignore"], exclude_paths=_excluded(baseline_path) | (extra_exclude or set()))
+    targets = data.get("targets")
+    if targets is not None and not (isinstance(targets, list) and all(isinstance(t, str) for t in targets)):
+        raise BaselineError("The baseline's target list is invalid.")
+    current = _scan(data, root, _excluded(baseline_path) | (extra_exclude or set()))
     return data, root, baseline_path, key_path, current
 
 
@@ -412,7 +481,8 @@ def cmd_update(args) -> int:
     patterns = data.get("diff", [])
     store = contents.ContentStore(contents.store_dir_for(baseline_path))
     if args.propose:
-        _write_proposal(make_body(root, current, data["ignore"], patterns, data.get("severity", [])), Path(args.propose))
+        _write_proposal(make_body(root, current, data["ignore"], patterns, data.get("severity", []), data.get("targets")),
+                        Path(args.propose))
         if patterns:
             contents.snapshot(store, root, current, patterns, prune=False)
         print(f"Proposal written to {args.propose}. Nothing is trusted until you sign it with your private key: "
@@ -431,7 +501,8 @@ def cmd_update(args) -> int:
                   "so it can't approve changes. Use --sign-with YOUR.key, or --propose proposal.json and sign it "
                   "on the trusted machine.")
             return 2
-    save(build(root, current, data["ignore"], signer, patterns, data.get("severity", [])), baseline_path)
+    save(build(root, current, data["ignore"], signer, patterns, data.get("severity", []), data.get("targets")),
+         baseline_path)
     if patterns:   # copies of the new trusted versions; old ones (and any old secrets in them) are deleted
         contents.snapshot(store, root, current, patterns)
     print(f"Baseline updated and re-signed ({plural(len(current), 'file')}).")
@@ -478,12 +549,13 @@ def cmd_watch(args) -> int:
         print(exc)
         return 2
     watcher = watching.Watcher(root, entries(data), data["ignore"], _excluded(baseline_path), emit,
-                               differ=_differ(data, root, baseline_path), rules=rules)
+                               differ=_differ(data, root, baseline_path), rules=rules, targets=data.get("targets"))
     guard = watching.BaselineGuard(baseline_path, lambda: load_verified(baseline_path, verifier))
     use_events = not args.poll and watching.watchdog_available()
     how = "instant change notifications" if use_events else f"a re-scan every {args.interval:g} s"
     if not args.json:
-        print(f"Watching {root} using {how}. Press Ctrl+C to stop.", flush=True)
+        what = f"{plural(len(data['targets']), 'target')} under {root}" if data.get("targets") else str(root)
+        print(f"Watching {what} using {how}. Press Ctrl+C to stop.", flush=True)
         if not args.poll and not use_events:
             print("Tip: pip install watchdog for instant detection instead of re-scanning.", flush=True)
     stop = threading.Event()
@@ -530,6 +602,8 @@ def _validate_proposal(data: dict) -> dict:
     ok = (isinstance(body, dict) and body.get("format") == FORMAT and isinstance(body.get("root"), str)
           and isinstance(body.get("ignore"), list) and isinstance(body.get("diff", []), list)
           and isinstance(body.get("files"), dict)
+          and (body.get("targets") is None or (isinstance(body["targets"], list)
+                                               and all(isinstance(t, str) for t in body["targets"])))
           and all(isinstance(k, str) and isinstance(v, dict) for k, v in body["files"].items()))
     if not ok:
         raise BaselineError("That isn't a valid proposal file.")
@@ -555,7 +629,7 @@ def cmd_sign(args) -> int:
         except BaselineError as exc:
             print(f"Refusing: the current baseline doesn't verify with your key, so it can't be compared. {exc}")
             return 2
-        for field in ("root", "ignore", "diff", "severity"):
+        for field in ("root", "targets", "ignore", "diff", "severity"):
             if current.get(field) != body.get(field):
                 print(f"WARNING: the proposal changes '{field}': {current.get(field)!r} -> {body.get(field)!r}")
         report = compare(entries(current), entries(body), _rules(current))
@@ -659,8 +733,11 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--sign-with", metavar="PRIVATE_KEY",
                        help="sign with this Ed25519 private key (or $FIM_SIGNING_KEY_FILE)")
 
-    p = sub.add_parser("init", help="take a trusted snapshot of a folder")
-    p.add_argument("folder")
+    p = sub.add_parser("init", help="take a trusted snapshot of a folder, several folders/files, or a profile")
+    p.add_argument("targets", nargs="*", metavar="TARGET",
+                   help="a folder, or several folders and files (wildcards like /home/*/.ssh are allowed)")
+    p.add_argument("--profile", metavar="NAME", help=f"a ready-made profile: {', '.join(profiling.PROFILES)} "
+                                                     "(see 'fim profiles')")
     p.add_argument("--ignore", action="append", default=[], metavar="PATTERN",
                    help="skip matching files, e.g. '*.log' or 'cache/' (repeatable)")
     p.add_argument("--force", action="store_true", help="overwrite an existing baseline")
@@ -739,6 +816,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--remove", action="store_true", help="remove the scheduled check for this baseline (with --install)")
     common(p)
     p.set_defaults(func=cmd_schedule)
+
+    p = sub.add_parser("profiles", help="list the ready-made profiles and what they watch")
+    p.set_defaults(func=lambda args: print(profiling.describe_all(), end="") or 0)
 
     p = sub.add_parser("alert-test", help="send a test alert to check your setup")
     alert_options(p)

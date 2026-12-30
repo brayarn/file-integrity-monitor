@@ -111,8 +111,8 @@ def _as_verifier(key_or_verifier):
 
 
 def make_body(root: Path, files: dict[str, Entry], ignore: list[str], diff: list[str] | None = None,
-              severity: list[str] | None = None) -> dict:
-    return {
+              severity: list[str] | None = None, targets: list[str] | None = None) -> dict:
+    body = {
         "format": FORMAT,
         "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "root": str(root),
@@ -122,6 +122,9 @@ def make_body(root: Path, files: dict[str, Entry], ignore: list[str], diff: list
         "severity": list(severity or []),   # your severity rules (signed, so they can't be quietly downgraded)
         "files": {path: e.to_dict() for path, e in sorted(files.items())},
     }
+    if targets:
+        body["targets"] = list(targets)   # signed: an attacker can't quietly drop /etc/cron.d from the list
+    return body
 
 
 def sign_body(body: dict, signer) -> dict:
@@ -129,9 +132,9 @@ def sign_body(body: dict, signer) -> dict:
 
 
 def build(root: Path, files: dict[str, Entry], ignore: list[str], key, diff: list[str] | None = None,
-          severity: list[str] | None = None) -> dict:
+          severity: list[str] | None = None, targets: list[str] | None = None) -> dict:
     """`key` is an HMAC secret (bytes) or a signer object (e.g. Ed25519)."""
-    return sign_body(make_body(root, files, ignore, diff, severity), key)
+    return sign_body(make_body(root, files, ignore, diff, severity, targets), key)
 
 
 def signature_alg(data: dict) -> str | None:

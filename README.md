@@ -33,6 +33,8 @@ $ python -m fim check
 8. **Public-key signatures** (optional) mean the watched machine can check the baseline but never forge one.
 9. **Owner changes and disguised file names** are flagged: a config handed to the web server's user, a hidden
    `.cache.php`, an `invoice.pdf.php`.
+10. **Several folders and files in one baseline,** plus ready-made profiles for Linux system files, Windows startup
+    locations and WordPress.
 
 ### The part most tutorials skip: protecting the baseline
 
@@ -242,6 +244,56 @@ python -m fim init demo-site --force \
 - **Alert only on what matters:** `--alert-min high` sends alerts for high and critical changes only. Critical ones
   are always sent at once, and tamper warnings are always sent
 
+### Watch several folders, or use a profile
+
+One baseline can cover several folders and single files. Wildcards are expanded on every check, so a new user's
+`.ssh` folder is picked up and reported as added:
+
+```bash
+python -m fim init /srv/site-a /srv/site-b /etc/nginx/nginx.conf -b sites.json
+python -m fim init '/home/*/.ssh' /root/.ssh -b ssh-keys.json
+```
+
+Only the listed targets are scanned (and watched live). A file *next to* a watched single file isn't reported.
+The list is part of the signed baseline, so an attacker can't quietly remove `/etc/cron.d` from it.
+
+**Profiles** pick the targets, the noise to skip and the severity rules for you. They're built around where
+attackers hide *persistence*, a way back in that survives a reboot or a password change:
+
+```bash
+python -m fim profiles                                           # what each one watches
+sudo python -m fim init --profile linux-system -b /var/lib/fim/system.json
+python -m fim init --profile windows-startup -b fim-startup.json     # in an Administrator terminal
+python -m fim init --profile wordpress /var/www/html -b wp.json
+```
+
+| Profile | Critical when... |
+| --- | --- |
+| `linux-system` | `/etc/ld.so.preload` appears (loads attacker code into every program), cron jobs or systemd services are added, `passwd`/`shadow`/`sudoers`/PAM/`sshd_config` change, or an SSH key is added. Programs in `/usr/bin` changing is high |
+| `windows-startup` | Anything appears in a Startup folder, a scheduled task is added, `hosts` changes, or a PowerShell profile changes |
+| `wordpress` | `wp-config.php` changes, anything appears in `mu-plugins` (loads on every page and doesn't appear in the normal plugin list), PHP lands in `uploads`, `.htaccess` or a theme's `functions.php` changes. Core files are high; plugins and themes are medium; media uploads are low |
+
+Here's a simulated attack on a real Linux system, caught by `linux-system`:
+
+```text
+[CRITICAL] MODIFIED      etc/passwd  (2870 -> 2902 bytes)
+    +backdoor:x:0:0::/root:/bin/bash
+[CRITICAL] ADDED         etc/cron.d/0update  (file)
+[CRITICAL] ADDED         etc/ld.so.preload  (file)
+[CRITICAL] ADDED         root/.ssh/authorized_keys  (file  [SUSPICIOUS: inside hidden folder .ssh/])
+[HIGH]     MODIFIED      etc/hosts  (81 -> 113 bytes)
+    +203.0.113.9 updates.example.com
+[HIGH]     MODIFIED      usr/bin/ls  (142312 -> 142313 bytes)
+```
+
+Your own `--ignore`, `--severity` and `--diff` are added to the profile's, and your severity rules come first.
+Profiles never diff files holding secrets (`shadow`, `wp-config.php`). After a system, WordPress or plugin
+update, review the changes and run `fim update`.
+
+**Limits:** run system profiles as root/Administrator, or unreadable files are only recorded as existing. A target
+that is itself a link is recorded as a link, not followed (on macOS, `/etc` is a link to `/private/etc`).
+Windows Registry Run keys aren't files, so they're out of reach.
+
 ### Owner changes and disguised names
 
 Attackers don't only edit files. They also change who owns them, and they name new files so a person looking at a
@@ -414,6 +466,8 @@ python -m fim update          # shows the changes and asks you to type 'yes'
 | Command or option | What it does |
 | --- | --- |
 | `init FOLDER --ignore '*.log' --ignore 'cache/'` | Skip files or folders that change all the time |
+| `init TARGET TARGET...` | Watch several folders and files in one baseline (wildcards allowed) |
+| `init --profile NAME`, `profiles` | Use a ready-made profile; list them |
 | `check --json`, `watch --json` | Machine-readable output |
 | `watch --poll --interval 5` | Re-scan every 5 seconds instead of using change notifications |
 | `init --severity LEVEL:KIND:PATTERN` | Your own severity rule (repeatable; checked before the defaults) |
@@ -464,6 +518,7 @@ file-integrity-monitor/
 │   ├── report.py      # the HTML report, with every file name escaped
 │   ├── heartbeat.py   # check-ins with an outside service, and gap detection
 │   ├── names.py       # hidden files, double extensions and other disguised names
+│   ├── profiles.py    # linux-system, windows-startup and wordpress
 │   └── cli.py         # init / check / update
 ├── tests/
 │   ├── test_fim.py    # every change type, every tamper attempt
@@ -475,7 +530,8 @@ file-integrity-monitor/
 │   ├── test_severity.py # levels, rule order, and attempts to downgrade them
 │   ├── test_report.py   # HTML report content, and XSS attempts through file names
 │   ├── test_heartbeat.py # check-ins, gaps, a deleted record, and URLs kept secret
-│   └── test_names.py    # owner changes, disguised names, and escape codes in output
+│   ├── test_names.py    # owner changes, disguised names, and escape codes in output
+│   └── test_targets.py  # several targets, wildcards, signed target lists, profiles
 └── docs/BUILD_LOG.md  # step-by-step build notes
 ```
 
@@ -484,7 +540,6 @@ file-integrity-monitor/
 - With the default secret key, an attacker who fully controls the machine can read the key and re-sign the
   baseline. Public-key signatures close that gap. An attacker can still stop the monitor from running: use
   `--heartbeat` so an outside service notices
-- One folder per baseline. Use several baselines (`-b`) to watch several folders
 
 ## Responsible use
 
