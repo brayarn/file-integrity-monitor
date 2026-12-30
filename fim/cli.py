@@ -31,6 +31,7 @@ import os
 from . import pubkey
 from . import schedule as scheduling
 from . import severity as sev
+from . import report as reporting
 from .baseline import (FORMAT, BaselineError, build, default_key_path, entries, load_key, load_or_create_key,
                        load_verified, make_body, read_json, save, sign_body, signature_alg)
 
@@ -182,7 +183,7 @@ def cmd_init(args) -> int:
     return 0
 
 
-def _load(args):
+def _load(args, extra_exclude: set | None = None):
     key_path = Path(args.key).expanduser() if args.key else default_key_path()
     baseline_path = Path(args.baseline).resolve()
     def public_key_hint():
@@ -210,7 +211,7 @@ def _load(args):
     root = Path(data["root"])
     if not root.is_dir():
         raise BaselineError(f"The watched folder {root} no longer exists.")
-    current = scan(root, data["ignore"], exclude_paths=_excluded(baseline_path))
+    current = scan(root, data["ignore"], exclude_paths=_excluded(baseline_path) | (extra_exclude or set()))
     return data, root, baseline_path, key_path, current
 
 
@@ -247,16 +248,41 @@ def _dispatcher(args, root: str):
                                min_level=getattr(args, "alert_min", "low"))
 
 
+def _html_path(args) -> Path | None:
+    return Path(args.html).expanduser().resolve() if getattr(args, "html", None) else None
+
+
+def _write_html(args, report=None, *, root="", baseline="", signature="", tamper=None) -> None:
+    path = _html_path(args)
+    if not path:
+        return
+    try:
+        reporting.write(reporting.render(report, root=root, baseline=baseline, signature=signature, tamper=tamper), path)
+        if not args.json:
+            print(f"HTML report written to {path} (readable only by you).")
+    except OSError as exc:
+        print(f"Couldn't write the HTML report: {exc}")
+
+
+def _signature_label(data: dict) -> str:
+    sig = data.get("signature") or {}
+    return f"{sig.get('alg', '?')}" + (f" (key {sig['key_id']})" if sig.get("key_id") else "")
+
+
 def cmd_check(args) -> int:
     try:
         dispatcher = _dispatcher(args, "")
     except alerting.AlertError as exc:
         print(exc)
         return 2
+    html_path = _html_path(args)
+    extra = {html_path, html_path.with_name(html_path.name + ".tmp")} if html_path else set()
     try:
-        data, root, baseline_path, _, current = _load(args)
+        data, root, baseline_path, _, current = _load(args, extra)
     except BaselineError as exc:
         print(exc)
+        if "TAMPER" in str(exc):
+            _write_html(args, baseline=str(Path(args.baseline).resolve()), tamper=str(exc))
         if dispatcher and "TAMPER" in str(exc):
             dispatcher.send([watching.Event("tamper", args.baseline, str(exc).replace("TAMPER WARNING: ", "", 1),
                                             time.time(), None, "critical")])
@@ -271,6 +297,7 @@ def cmd_check(args) -> int:
     if getattr(args, "stamp", False) and not args.json:
         print(f"== {time.strftime('%Y-%m-%d %H:%M:%S')}  fim check {baseline_path} ==")
     _print_report(report, args.json)
+    _write_html(args, report, root=str(root), baseline=str(baseline_path), signature=_signature_label(data))
     if dispatcher and not report.clean:
         dispatcher.root = str(root)
         now = time.time()
@@ -580,6 +607,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("check", help="compare the folder against the baseline")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.add_argument("--stamp", action="store_true", help="start the output with the date and time (for logs)")
+    p.add_argument("--html", metavar="FILE", help="also write a self-contained HTML report you can open or attach")
     alert_options(p)
     common(p)
     p.set_defaults(func=cmd_check)

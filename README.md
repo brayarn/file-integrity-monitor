@@ -240,6 +240,26 @@ python -m fim init demo-site --force \
 - **Alert only on what matters:** `--alert-min high` sends alerts for high and critical changes only. Critical ones
   are always sent at once, and tamper warnings are always sent
 
+### HTML report
+
+Add `--html` to any check to get a single page you can open in a browser, print, or attach to a ticket: a summary
+by severity, every change (most severe first) and the diffs.
+
+```bash
+python -m fim check --html report.html
+```
+
+File names are chosen by whoever creates the files, so the report treats them as hostile. A file called
+`<script>steal()</script>.php` shows up as text, never as code:
+
+- **Everything is escaped,** file names, details and diffs alike
+- **No scripts at all,** and a Content Security Policy that blocks them anyway, as a second layer. I checked this
+  layer on its own in a browser, with escaping switched off: it blocked every injected script
+- **Nothing is loaded from the internet** (no fonts, no CDNs): it works offline, and opening it tells no one anything
+- **Readable only by you,** because it can contain file names and diffs. Secret values stay `[REDACTED]`
+- **It doesn't report itself:** saving it inside the watched folder doesn't make it show up as a new file
+- **If the baseline was tampered with,** the report says so in place of a comparison
+
 ### Scheduled checks
 
 Instead of keeping `fim watch` running, have `check --alert` run on a schedule. It only sends something when files
@@ -333,6 +353,7 @@ python -m fim update          # shows the changes and asks you to type 'yes'
 | `alert-test --alert WHERE` | Send a test alert |
 | `schedule --every 15m/2h/1d [--install] [--remove]` | Run `check` automatically (cron or Task Scheduler) |
 | `--env-file FILE` | Load settings such as webhook links from a file only you can read |
+| `check --html FILE` | Also write an HTML report |
 | `check --stamp` | Start the output with the date and time |
 | `-b FILE` | Use a baseline somewhere other than `./fim-baseline.json` |
 | `--key FILE`, or `FIM_KEY_FILE` | Use a key somewhere other than your user config folder |
@@ -364,6 +385,7 @@ file-integrity-monitor/
 │   ├── pubkey.py      # Ed25519 keys: sign on a trusted machine, verify on the watched one
 │   ├── schedule.py    # cron / Task Scheduler setup, env files with permission checks
 │   ├── severity.py    # critical / high / medium / low: defaults and your signed rules
+│   ├── report.py      # the HTML report, with every file name escaped
 │   └── cli.py         # init / check / update
 ├── tests/
 │   ├── test_fim.py    # every change type, every tamper attempt
@@ -372,7 +394,8 @@ file-integrity-monitor/
 │   ├── test_content.py # diffs: redaction, tampered copies, hidden escape codes
 │   ├── test_pubkey.py # public-key signing, forgery and algorithm-confusion attacks
 │   ├── test_schedule.py # schedules: quoting, command injection, keeping other cron jobs
-│   └── test_severity.py # levels, rule order, and attempts to downgrade them
+│   ├── test_severity.py # levels, rule order, and attempts to downgrade them
+│   └── test_report.py   # HTML report content, and XSS attempts through file names
 └── docs/BUILD_LOG.md  # step-by-step build notes
 ```
 

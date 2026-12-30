@@ -247,6 +247,29 @@ Not every change matters equally: a new script in an uploads folder is an emerge
 **The design question:** which levels must never depend on configuration? Anything an attacker would most like to
 hide (tampering, privilege escalation) is fixed in code, so a mistaken or malicious rule can't silence it.
 
+## Step 13 (v0.8): HTML report
+
+**What:** `check --html report.html` writes one self-contained page with a severity summary, the changes and their
+diffs, ready to open, print or attach to an incident ticket.
+
+**Why it's a security feature, not just formatting:** the report shows file names, and attackers choose file
+names. A page that pastes them in as-is turns `<img src=x onerror=...>.php` into code running in the browser of the
+person investigating the attack (cross-site scripting, XSS).
+
+**How it's protected:**
+- **Escape everything,** attributes included, after neutralising control characters
+- **Defence in depth:** the page has no scripts, and its Content Security Policy (`default-src 'none'`) forbids
+  them. I tested this layer on its own by switching escaping off: the browser blocked every injected handler
+- **No external resources,** so the report works offline and opening it can't leak anything
+- **Owner-only, atomic write,** and the report is excluded from the scan so it never reports itself
+- **Tamper-aware:** a failed signature check produces a TAMPER WARNING page, not a misleading "all clear"
+
+**Tested in a real browser (headless Chromium):** with hostile file names no alert fired, no element was created
+from a file name and no network request was made.
+
+**Post idea:** "The report is part of the attack surface too." Show the hostile file names, then the report
+showing them harmlessly as text.
+
 ## What I learned
 
 - A hash tells you *that* something changed; a signature tells you whether you can trust the record of what it was
@@ -259,6 +282,7 @@ hide (tampering, privilege escalation) is fixed in code, so a mistaken or malici
 - Never let data choose how it gets verified
 - Automation runs in a different world from your terminal (no PATH, no secrets, a different folder): test it there
 - Configuration is attack surface too: protect it like data, and hard-code the alarms that must never be silenced
+- Output is attack surface too: anything shown in a browser needs escaping, and a second layer for the day escaping fails
 
 ## Screenshots to capture for the post
 
@@ -269,4 +293,5 @@ hide (tampering, privilege escalation) is fixed in code, so a mistaken or malici
 - [ ] A diff showing `listen=0.0.0.0` and `db_password=[REDACTED]`, and the visible escape-code markers
 - [ ] The algorithm-confusion attack ending in TAMPER WARNING, and `fim sign --against` showing `ADDED shell.php`
 - [ ] A `check` report sorted by severity, critical first
+- [ ] The HTML report, with a hostile file name shown harmlessly as text
 - [ ] The Actions tab with every job green
