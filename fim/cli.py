@@ -8,6 +8,7 @@
     python -m fim alert-test --alert desktop   check that alerts reach you
     python -m fim keygen               create a public-key pair (the watched machine only gets the public key)
     python -m fim sign PROPOSAL        approve a proposed baseline with your private key, on a trusted machine
+    python -m fim schedule --every 1h --alert discord --env-file fim.env   run checks automatically
 
 Exit codes (handy for scripts and scheduled jobs):
     0  nothing changed
@@ -28,6 +29,7 @@ from . import __version__
 import os
 
 from . import pubkey
+from . import schedule as scheduling
 from .baseline import (FORMAT, BaselineError, build, default_key_path, entries, load_key, load_or_create_key,
                        load_verified, make_body, read_json, save, sign_body, signature_alg)
 
@@ -248,6 +250,8 @@ def cmd_check(args) -> int:
         return 2
     report = compare(entries(data), current)
     _attach_diffs(report, data, root, baseline_path)
+    if getattr(args, "stamp", False) and not args.json:
+        print(f"== {time.strftime('%Y-%m-%d %H:%M:%S')}  fim check {baseline_path} ==")
     _print_report(report, args.json)
     if dispatcher and not report.clean:
         dispatcher.root = str(root)
@@ -442,6 +446,66 @@ def cmd_sign(args) -> int:
     return 0
 
 
+def cmd_schedule(args) -> int:
+    baseline = Path(args.baseline).expanduser()
+    env_file = Path(args.env_file).expanduser() if args.env_file else None
+    key = Path(args.key or os.environ.get("FIM_KEY_FILE", "")).expanduser() if (args.key or os.environ.get("FIM_KEY_FILE")) else None
+    verify = _verify_with_path(args)
+    workdir = Path(__file__).resolve().parent.parent          # the folder that contains the fim package
+    log = Path(args.log).expanduser() if args.log else baseline.resolve().with_name("fim-check.log")
+    is_windows = sys.platform == "win32"
+    try:
+        if args.remove:
+            if not args.install:
+                print("Add --install to actually remove the scheduled check.")
+                return 2
+            if is_windows:
+                scheduling.install_windows(None, baseline)
+            else:
+                scheduling.install_cron(None, baseline)
+            print(f"Removed the scheduled check for {baseline.resolve()}.")
+            return 0
+        if not baseline.exists():
+            print(f"No baseline at {baseline}. Create one first with: fim init <folder>")
+            return 2
+        amount, unit = scheduling.parse_every(args.every)
+        if env_file:
+            loaded_env = scheduling.load_env_file(env_file, environ={})   # also checks its permissions
+        else:
+            loaded_env = {}
+        if args.alert:
+            alerting.sinks_from_env(args.alert, env={**os.environ, **loaded_env})   # fail now, not at 3 a.m.
+            secret_vars = [v for v in ("FIM_DISCORD_WEBHOOK", "FIM_SLACK_WEBHOOK", "FIM_WEBHOOK_URL", "FIM_SMTP_PASSWORD")
+                           if v in os.environ and v not in loaded_env]
+            if secret_vars and not env_file:
+                print(f"Your alert settings ({', '.join(secret_vars)}) are only in this terminal; scheduled jobs "
+                      "won't see them. Put them in an env file (chmod 600) and pass --env-file.")
+                return 2
+        run_args = scheduling.check_args(baseline, args.alert, env_file, verify, key)
+        if is_windows:
+            task = scheduling.windows_task_args(amount, unit, run_args, workdir, log, baseline)
+            print("Scheduled task (Windows Task Scheduler):")
+            print("  " + " ".join(task))
+        else:
+            line = scheduling.cron_line(scheduling.cron_timing(amount, unit, str(baseline.resolve())),
+                                        run_args, workdir, log, baseline)
+            print("Cron line:")
+            print("  " + line)
+        print(f"Output is appended to {log.resolve()}.")
+        if not args.install:
+            print("\nNothing was installed. Re-run with --install to add it (only this line is added or replaced).")
+            return 0
+        if is_windows:
+            scheduling.install_windows(task, baseline)
+        else:
+            scheduling.install_cron(line, baseline)
+        print(f"\nInstalled. Remove it any time with: fim schedule -b {baseline} --remove --install")
+        return 0
+    except (scheduling.ScheduleError, alerting.AlertError) as exc:
+        print(exc)
+        return 2
+
+
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -480,9 +544,12 @@ def main(argv: list[str] | None = None) -> int:
                             "secrets come from environment variables, see README)")
         p.add_argument("--alert-diffs", action="store_true",
                        help="include diffs in alerts (off by default: they reveal file contents)")
+        p.add_argument("--env-file", metavar="FILE",
+                       help="load KEY=VALUE settings (webhook links, passwords) from a file only you can read")
 
     p = sub.add_parser("check", help="compare the folder against the baseline")
     p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.add_argument("--stamp", action="store_true", help="start the output with the date and time (for logs)")
     alert_options(p)
     common(p)
     p.set_defaults(func=cmd_check)
@@ -519,11 +586,26 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--yes", action="store_true", help="don't ask for confirmation")
     p.set_defaults(func=cmd_sign)
 
+    p = sub.add_parser("schedule", help="run 'check' automatically (cron on Linux/macOS, Task Scheduler on Windows)")
+    p.add_argument("--every", default="1h", help="how often: e.g. 15m, 2h or 1d (default 1h)")
+    alert_options(p)
+    p.add_argument("--log", metavar="FILE", help="where to append each run's output (default: next to the baseline)")
+    p.add_argument("--install", action="store_true", help="actually install it (otherwise it's only shown)")
+    p.add_argument("--remove", action="store_true", help="remove the scheduled check for this baseline (with --install)")
+    common(p)
+    p.set_defaults(func=cmd_schedule)
+
     p = sub.add_parser("alert-test", help="send a test alert to check your setup")
     alert_options(p)
     p.set_defaults(func=cmd_alert_test)
 
     args = parser.parse_args(argv)
+    if getattr(args, "env_file", None) and args.func is not cmd_schedule:
+        try:
+            scheduling.load_env_file(Path(args.env_file).expanduser())
+        except scheduling.ScheduleError as exc:
+            print(exc)
+            return 2
     if getattr(args, "interval", 1) <= 0 or getattr(args, "rescan", 1) <= 0 or getattr(args, "alert_window", 1) < 0:
         parser.error("--interval and --rescan must be positive, and --alert-window can't be negative")
     return args.func(args)

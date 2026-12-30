@@ -202,6 +202,24 @@ Changes that make the next failure explain itself:
 
 **Lesson:** when a failure leaves no evidence, the first fix is to make it leave evidence next time.
 
+## Step 11 (v0.6): Scheduled checks
+
+`fim schedule --every 1h --alert discord --env-file fim.env --install` sets up a regular `check --alert`, using cron
+on Linux and macOS or Task Scheduler on Windows.
+
+| Risk | Defence |
+| --- | --- |
+| Webhook links or passwords end up in the crontab, which is easy to read, copy and back up | Secrets live in an env file loaded at run time; the tool **refuses** an env file other users can read |
+| Secrets set only in your terminal, so the scheduled job silently can't alert | Detected at setup, with an explanation |
+| Cron's near-empty PATH and different working folder break the job | Absolute paths, the exact Python in use, an explicit `cd` |
+| A folder named `x; touch PWNED; $(…)` injects a command into the schedule | Every part is shell-quoted; on Windows, dangerous characters are refused. A test runs the line with `/bin/sh` and checks nothing ran |
+| Installing wipes the user's other cron jobs | Only our own marked line is added or replaced, and nothing is installed without `--install` |
+| Misconfigured alerts only fail at 3 a.m. | Alert settings are validated when the schedule is created |
+
+**Tested the way cron runs it:** I ran the generated line with an empty environment, from `/`, with a space in
+every path. It found the change, appended a timestamped report to the log, and sent the alert using the webhook
+from the private env file. To confirm the injection test is real, I removed the quoting: the test failed.
+
 ## What I learned
 
 - A hash tells you *that* something changed; a signature tells you whether you can trust the record of what it was
@@ -212,6 +230,7 @@ Changes that make the next failure explain itself:
 - Every feature that stores data (here, copies for diffs) creates something new to protect: decide who can read it, how it's verified, and when it's deleted
 - Separate "can check" from "can approve": put only the public key where attackers might be
 - Never let data choose how it gets verified
+- Automation runs in a different world from your terminal (no PATH, no secrets, a different folder): test it there
 
 ## Screenshots to capture for the post
 

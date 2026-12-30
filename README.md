@@ -209,13 +209,37 @@ MODIFIED config/app.conf (12 -> 11 bytes)
 - **Encrypted only:** webhooks must use `https://`, and email is only sent over an encrypted connection
 - **A failed alert never stops the monitor.** It retries once, prints a warning and keeps watching
 
-**Scheduled checks instead of watching:** run `check --alert` from cron (Mac and Linux) or Task Scheduler
-(Windows). It only sends something when files changed or the baseline was tampered with:
+**Scheduled checks instead of watching:** see the next section. `fim schedule` sets them up for you.
+
+### Scheduled checks
+
+Instead of keeping `fim watch` running, have `check --alert` run on a schedule. It only sends something when files
+changed or the baseline was tampered with.
+
+Alert secrets go in an **env file that only you can read**. Never put them in the schedule itself: crontabs and
+scheduled tasks are easy to read, copy and back up.
 
 ```bash
-# crontab -e: check every hour at minute 17
-17 * * * *  cd /path/to/file-integrity-monitor && FIM_DISCORD_WEBHOOK=... python3 -m fim check -b /path/to/fim-baseline.json --alert discord
+cat > fim.env <<'END'
+FIM_DISCORD_WEBHOOK=https://discord.com/api/webhooks/...
+END
+chmod 600 fim.env                      # the tool refuses an env file other users can read
+
+python -m fim schedule --every 1h --alert discord --env-file fim.env             # shows what it would install
+python -m fim schedule --every 1h --alert discord --env-file fim.env --install   # installs it
+python -m fim schedule --remove --install                                        # removes it
 ```
+
+It uses **cron** on Linux and macOS and **Task Scheduler** on Windows:
+
+- **Shown first:** nothing is installed without `--install`
+- **Your other cron jobs are kept:** only this tool's own marked line is added or replaced
+- **Works the way cron runs:** absolute paths, the exact Python you're using, and a fixed working folder. Every
+  path is quoted, so a folder name containing spaces or shell characters can't break the job or inject a command
+- **Fails now, not at 3 a.m.:** missing alert settings, or ones that only exist in your terminal, are caught when
+  you set it up
+- **Timestamped log:** each run's output is appended to `fim-check.log` next to the baseline
+- The time within the hour is picked from the baseline's path, so many machines don't all run at :00
 
 ### 8. Use public-key signatures (optional)
 
@@ -276,6 +300,9 @@ python -m fim update          # shows the changes and asks you to type 'yes'
 | `--sign-with KEY`, `--verify-with PUB` | Sign with a private key; check with a public key |
 | `init/update --propose FILE`, `sign FILE --against BASELINE -o OUT` | Approve changes without the private key ever touching the watched machine |
 | `alert-test --alert WHERE` | Send a test alert |
+| `schedule --every 15m/2h/1d [--install] [--remove]` | Run `check` automatically (cron or Task Scheduler) |
+| `--env-file FILE` | Load settings such as webhook links from a file only you can read |
+| `check --stamp` | Start the output with the date and time |
 | `-b FILE` | Use a baseline somewhere other than `./fim-baseline.json` |
 | `--key FILE`, or `FIM_KEY_FILE` | Use a key somewhere other than your user config folder |
 
@@ -304,13 +331,15 @@ file-integrity-monitor/
 │   ├── alerts.py      # desktop, Discord, Slack, webhook and email alerts, batched and escaped
 │   ├── content.py     # trusted copies and diffs: verified, redacted, cleaned
 │   ├── pubkey.py      # Ed25519 keys: sign on a trusted machine, verify on the watched one
+│   ├── schedule.py    # cron / Task Scheduler setup, env files with permission checks
 │   └── cli.py         # init / check / update
 ├── tests/
 │   ├── test_fim.py    # every change type, every tamper attempt
 │   ├── test_watch.py  # live watching, including real OS change events
 │   ├── test_alerts.py # batching, escaping malicious names, https and email encryption
 │   ├── test_content.py # diffs: redaction, tampered copies, hidden escape codes
-│   └── test_pubkey.py # public-key signing, forgery and algorithm-confusion attacks
+│   ├── test_pubkey.py # public-key signing, forgery and algorithm-confusion attacks
+│   └── test_schedule.py # schedules: quoting, command injection, keeping other cron jobs
 └── docs/BUILD_LOG.md  # step-by-step build notes
 ```
 
