@@ -10,12 +10,13 @@ intrusion-detection tools like Tripwire and OSSEC.
 
 ```text
 $ python -m fim check
-MODIFIED      config/app.conf  (12 -> 11 bytes)
-PERMISSIONS   run.sh  (0o644 -> 0o4777  [RISKY: now setuid, now writable by anyone])
-DELETED       index.html  (file)
-ADDED         backdoor.php  (file)
+[CRITICAL] PERMISSIONS   run.sh  (0o644 -> 0o4755  [RISKY: now setuid])
+[CRITICAL] ADDED         uploads/shell.php  (file)
+[HIGH]     MODIFIED      config/app.conf  (12 -> 11 bytes)
+[MEDIUM]   DELETED       index.html  (file)
+[LOW]      MODIFIED      images/logo.png  (4 -> 4 bytes)
 
-4 changes (1 modified, 1 permissions, 1 deleted, 1 added) in 3 files.
+5 changes (2 critical, 1 high, 1 medium, 1 low) in 4 files.
 ```
 
 ## How it works
@@ -28,7 +29,8 @@ ADDED         backdoor.php  (file)
 4. **`fim watch`** reports changes live, within about a second of them happening.
 5. **`--alert`** sends the news to your desktop, Discord, Slack, any webhook, or email.
 6. **`--diff`** shows *what* changed inside text files, not just that they changed.
-7. **Public-key signatures** (optional) mean the watched machine can check the baseline but never forge one.
+7. **Severity levels** put the emergencies first: a web shell is critical, an edited logo is low.
+8. **Public-key signatures** (optional) mean the watched machine can check the baseline but never forge one.
 
 ### The part most tutorials skip: protecting the baseline
 
@@ -211,6 +213,33 @@ MODIFIED config/app.conf (12 -> 11 bytes)
 
 **Scheduled checks instead of watching:** see the next section. `fim schedule` sets them up for you.
 
+### Severity levels
+
+Every change gets a level, and reports list the most severe first:
+
+| Level | Built-in examples |
+| --- | --- |
+| **Critical** | A new script in an uploads folder (`uploads/shell.php`); a setuid or world-writable change; any change to `authorized_keys`, `.htaccess`, `sudoers`, `.bashrc`; a tampered baseline |
+| **High** | New or changed executables and scripts (`.exe`, `.php`, `.sh`...); edited config files (`.conf`, `.yaml`, `.env`...); a file swapped for a symlink |
+| **Medium** | Anything else |
+| **Low** | Images, fonts, logs, plain text and documents; a file put back (RESTORED) |
+
+Add your own rules when you create the baseline: `LEVEL:KIND:PATTERN`, checked in order before the defaults.
+KIND is `added`, `deleted`, `modified`, `permissions`, `type` or `any`:
+
+```bash
+python -m fim init demo-site --force \
+    --severity 'critical:modified:*.conf' \
+    --severity 'high:deleted:*.html' \
+    --severity 'low:any:cache/'
+```
+
+- **Rules are part of the signed baseline.** An attacker can't quietly downgrade "new PHP file" to low to stay
+  under your alert threshold: editing them is a TAMPER WARNING, and `fim sign` warns if a proposal changes them
+- **Some things can't be lowered:** risky permission changes and tampering are always critical, whatever the rules say
+- **Alert only on what matters:** `--alert-min high` sends alerts for high and critical changes only. Critical ones
+  are always sent at once, and tamper warnings are always sent
+
 ### Scheduled checks
 
 Instead of keeping `fim watch` running, have `check --alert` run on a schedule. It only sends something when files
@@ -293,6 +322,8 @@ python -m fim update          # shows the changes and asks you to type 'yes'
 | `init FOLDER --ignore '*.log' --ignore 'cache/'` | Skip files or folders that change all the time |
 | `check --json`, `watch --json` | Machine-readable output |
 | `watch --poll --interval 5` | Re-scan every 5 seconds instead of using change notifications |
+| `init --severity LEVEL:KIND:PATTERN` | Your own severity rule (repeatable; checked before the defaults) |
+| `--alert-min LEVEL` | Only alert at or above `low`, `medium`, `high` or `critical` |
 | `init --diff PATTERN` | Keep trusted copies of matching text files, to show what changed (repeatable) |
 | `--alert WHERE`, `--alert-window N` | Send alerts; group those within N seconds (default 10) |
 | `--alert-diffs` | Include diffs in alerts (off by default) |
@@ -332,6 +363,7 @@ file-integrity-monitor/
 │   ├── content.py     # trusted copies and diffs: verified, redacted, cleaned
 │   ├── pubkey.py      # Ed25519 keys: sign on a trusted machine, verify on the watched one
 │   ├── schedule.py    # cron / Task Scheduler setup, env files with permission checks
+│   ├── severity.py    # critical / high / medium / low: defaults and your signed rules
 │   └── cli.py         # init / check / update
 ├── tests/
 │   ├── test_fim.py    # every change type, every tamper attempt
@@ -339,7 +371,8 @@ file-integrity-monitor/
 │   ├── test_alerts.py # batching, escaping malicious names, https and email encryption
 │   ├── test_content.py # diffs: redaction, tampered copies, hidden escape codes
 │   ├── test_pubkey.py # public-key signing, forgery and algorithm-confusion attacks
-│   └── test_schedule.py # schedules: quoting, command injection, keeping other cron jobs
+│   ├── test_schedule.py # schedules: quoting, command injection, keeping other cron jobs
+│   └── test_severity.py # levels, rule order, and attempts to downgrade them
 └── docs/BUILD_LOG.md  # step-by-step build notes
 ```
 

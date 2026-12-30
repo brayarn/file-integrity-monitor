@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from .scanner import Entry
+from .severity import Rule, classify, rank
 
 
 @dataclass
@@ -13,6 +14,7 @@ class Change:
     path: str
     detail: str = ""
     diff: list[str] | None = None
+    severity: str = "medium"
 
 
 @dataclass
@@ -26,6 +28,9 @@ class Report:
 
     def count(self, kind: str) -> int:
         return sum(1 for c in self.changes if c.kind == kind)
+
+    def count_severity(self, level: str) -> int:
+        return sum(1 for c in self.changes if c.severity == level)
 
 
 def risk(old_mode: str | None, new_mode: str | None) -> str:
@@ -49,7 +54,7 @@ def risk(old_mode: str | None, new_mode: str | None) -> str:
 ORDER = {"modified": 0, "type": 1, "permissions": 2, "deleted": 3, "added": 4}
 
 
-def compare(old: dict[str, Entry], new: dict[str, Entry]) -> Report:
+def compare(old: dict[str, Entry], new: dict[str, Entry], rules: list[Rule] | None = None) -> Report:
     report = Report(checked=len(new))
     for path in sorted(old.keys() | new.keys()):
         before, after = old.get(path), new.get(path)
@@ -66,5 +71,7 @@ def compare(old: dict[str, Entry], new: dict[str, Entry]) -> Report:
                 report.changes.append(Change("modified", path, f"link {before.target} -> {after.target}"))
             if before.mode != after.mode:
                 report.changes.append(Change("permissions", path, f"{before.mode} -> {after.mode}{risk(before.mode, after.mode)}"))
-    report.changes.sort(key=lambda c: (ORDER[c.kind], c.path))
+    for c in report.changes:
+        c.severity = classify(c.kind, c.path, c.detail, rules)
+    report.changes.sort(key=lambda c: (rank(c.severity), ORDER[c.kind], c.path))
     return report

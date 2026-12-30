@@ -30,6 +30,7 @@ import os
 
 from . import pubkey
 from . import schedule as scheduling
+from . import severity as sev
 from .baseline import (FORMAT, BaselineError, build, default_key_path, entries, load_key, load_or_create_key,
                        load_verified, make_body, read_json, save, sign_body, signature_alg)
 
@@ -76,7 +77,7 @@ def _print_report(report: Report, as_json: bool) -> None:
         print(json.dumps({
             "clean": report.clean,
             "checked": report.checked,
-            "changes": [{"kind": c.kind, "path": c.path, "detail": c.detail,
+            "changes": [{"severity": c.severity, "kind": c.kind, "path": c.path, "detail": c.detail,
                          **({"diff": c.diff} if c.diff else {})} for c in report.changes],
         }, indent=2))
         return
@@ -86,9 +87,10 @@ def _print_report(report: Report, as_json: bool) -> None:
         return
     for c in report.changes:
         detail = f"  ({c.detail})" if c.detail else ""
-        print(f"{LABELS[c.kind]:<13} {c.path}{detail}")
+        print(f"{'[' + c.severity.upper() + ']':<11}{LABELS[c.kind]:<13} {c.path}{detail}")
         _print_diff(c.diff)
-    summary = ", ".join(f"{report.count(k)} {k}" for k in LABELS if report.count(k))
+    summary = ", ".join(f"{report.count_severity(level)} {level}" for level in reversed(sev.LEVELS)
+                        if report.count_severity(level))
     print(f"\n{plural(len(report.changes), 'change')} ({summary}) in {plural(report.checked, 'file')}.")
 
 
@@ -148,23 +150,24 @@ def cmd_init(args) -> int:
         return 2
     try:
         signer = None if args.propose else _signer(args)
-    except pubkey.PublicKeyError as exc:
+        sev.load_rules(args.severity)            # reject a typo now, not at alert time
+    except (pubkey.PublicKeyError, sev.SeverityError) as exc:
         print(exc)
         return 2
     files = scan(root, args.ignore, exclude_paths=_excluded(baseline_path))
     created = False
     if args.propose:
-        _write_proposal(make_body(root, files, args.ignore, args.diff), Path(args.propose))
+        _write_proposal(make_body(root, files, args.ignore, args.diff, args.severity), Path(args.propose))
         print(f"Proposed baseline of {plural(len(files), 'file')} written to {args.propose}. It is NOT trusted yet: "
               f"copy it to the machine with your private key and run 'fim sign {Path(args.propose).name} "
               f"--sign-with YOUR.key -o {baseline_path.name}', then copy the signed baseline back to {baseline_path}.")
     elif signer:
-        save(build(root, files, args.ignore, signer, args.diff), baseline_path)
+        save(build(root, files, args.ignore, signer, args.diff, args.severity), baseline_path)
         print(f"Trusted baseline of {plural(len(files), 'file')} saved to {baseline_path}, signed with the "
               f"private key {signer.key_id}. The watched machine only needs the public key (--verify-with).")
     else:
         key, created = load_or_create_key(key_path)
-        save(build(root, files, args.ignore, key, args.diff), baseline_path)
+        save(build(root, files, args.ignore, key, args.diff, args.severity), baseline_path)
         print(f"Trusted baseline of {plural(len(files), 'file')} saved to {baseline_path}, signed with the key at {key_path}.")
     if args.diff:
         store_dir = contents.store_dir_for(baseline_path)
@@ -218,6 +221,14 @@ def _differ(data: dict, root: Path, baseline_path: Path):
     return lambda rel, sha: contents.diff_lines(store, root, rel, sha, patterns)
 
 
+def _rules(data: dict) -> list:
+    """Severity rules from the signed baseline. A malformed one means the baseline can't be trusted."""
+    try:
+        return sev.load_rules(data.get("severity", []))
+    except sev.SeverityError as exc:
+        raise BaselineError(f"The baseline's severity rules are invalid: {exc}") from None
+
+
 def _attach_diffs(report: Report, data: dict, root: Path, baseline_path: Path) -> None:
     differ = _differ(data, root, baseline_path)
     trusted = data["files"]
@@ -232,7 +243,8 @@ def _dispatcher(args, root: str):
         return None
     sinks = alerting.sinks_from_env(args.alert)
     return alerting.Dispatcher(sinks, root, window=getattr(args, "alert_window", 10.0),
-                               include_diffs=getattr(args, "alert_diffs", False))
+                               include_diffs=getattr(args, "alert_diffs", False),
+                               min_level=getattr(args, "alert_min", "low"))
 
 
 def cmd_check(args) -> int:
@@ -246,9 +258,15 @@ def cmd_check(args) -> int:
     except BaselineError as exc:
         print(exc)
         if dispatcher and "TAMPER" in str(exc):
-            dispatcher.send([watching.Event("tamper", args.baseline, str(exc).replace("TAMPER WARNING: ", "", 1), time.time())])
+            dispatcher.send([watching.Event("tamper", args.baseline, str(exc).replace("TAMPER WARNING: ", "", 1),
+                                            time.time(), None, "critical")])
         return 2
-    report = compare(entries(data), current)
+    try:
+        rules = _rules(data)
+    except BaselineError as exc:
+        print(exc)
+        return 2
+    report = compare(entries(data), current, rules)
     _attach_diffs(report, data, root, baseline_path)
     if getattr(args, "stamp", False) and not args.json:
         print(f"== {time.strftime('%Y-%m-%d %H:%M:%S')}  fim check {baseline_path} ==")
@@ -256,7 +274,7 @@ def cmd_check(args) -> int:
     if dispatcher and not report.clean:
         dispatcher.root = str(root)
         now = time.time()
-        dispatcher.send([watching.Event(c.kind, c.path, c.detail, now, c.diff) for c in report.changes])
+        dispatcher.send([watching.Event(c.kind, c.path, c.detail, now, c.diff, c.severity) for c in report.changes])
     return 0 if report.clean else 1
 
 
@@ -286,7 +304,7 @@ def cmd_update(args) -> int:
     except BaselineError as exc:
         print(exc)
         return 2
-    report = compare(entries(data), current)
+    report = compare(entries(data), current, _rules(data))
     if report.clean:
         print("Nothing changed; the baseline is already up to date.")
         return 0
@@ -300,7 +318,7 @@ def cmd_update(args) -> int:
     patterns = data.get("diff", [])
     store = contents.ContentStore(contents.store_dir_for(baseline_path))
     if args.propose:
-        _write_proposal(make_body(root, current, data["ignore"], patterns), Path(args.propose))
+        _write_proposal(make_body(root, current, data["ignore"], patterns, data.get("severity", [])), Path(args.propose))
         if patterns:
             contents.snapshot(store, root, current, patterns, prune=False)
         print(f"Proposal written to {args.propose}. Nothing is trusted until you sign it with your private key: "
@@ -319,7 +337,7 @@ def cmd_update(args) -> int:
                   "so it can't approve changes. Use --sign-with YOUR.key, or --propose proposal.json and sign it "
                   "on the trusted machine.")
             return 2
-    save(build(root, current, data["ignore"], signer, patterns), baseline_path)
+    save(build(root, current, data["ignore"], signer, patterns, data.get("severity", [])), baseline_path)
     if patterns:   # copies of the new trusted versions; old ones (and any old secrets in them) are deleted
         contents.snapshot(store, root, current, patterns)
     print(f"Baseline updated and re-signed ({plural(len(current), 'file')}).")
@@ -341,18 +359,25 @@ def cmd_watch(args) -> int:
 
     def emit(event: watching.Event) -> None:
         if dispatcher and event.kind != "info":
-            dispatcher.add(event)
+            dispatcher.add(event)              # the dispatcher drops anything below --alert-min
         stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(event.time))
         if args.json:
-            print(json.dumps({"time": stamp, "kind": event.kind, "path": event.path, "detail": event.detail,
+            print(json.dumps({"time": stamp, "severity": event.severity, "kind": event.kind, "path": event.path,
+                              "detail": event.detail,
                               **({"diff": event.diff} if event.diff else {})}), flush=True)
         else:
             detail = f"  ({event.detail})" if event.detail else ""
-            print(f"{stamp}  {EVENT_LABELS[event.kind]:<14} {event.path}{detail}", flush=True)
-            _print_diff(event.diff, indent=" " * 37)
+            level = f"[{event.severity.upper()}]" if event.severity else ""
+            print(f"{stamp}  {level:<11}{EVENT_LABELS[event.kind]:<14} {event.path}{detail}", flush=True)
+            _print_diff(event.diff, indent=" " * 48)
 
+    try:
+        rules = _rules(data)
+    except BaselineError as exc:
+        print(exc)
+        return 2
     watcher = watching.Watcher(root, entries(data), data["ignore"], _excluded(baseline_path), emit,
-                               differ=_differ(data, root, baseline_path))
+                               differ=_differ(data, root, baseline_path), rules=rules)
     guard = watching.BaselineGuard(baseline_path, lambda: load_verified(baseline_path, verifier))
     use_events = not args.poll and watching.watchdog_available()
     how = "instant change notifications" if use_events else f"a re-scan every {args.interval:g} s"
@@ -425,10 +450,10 @@ def cmd_sign(args) -> int:
         except BaselineError as exc:
             print(f"Refusing: the current baseline doesn't verify with your key, so it can't be compared. {exc}")
             return 2
-        for field in ("root", "ignore", "diff"):
+        for field in ("root", "ignore", "diff", "severity"):
             if current.get(field) != body.get(field):
                 print(f"WARNING: the proposal changes '{field}': {current.get(field)!r} -> {body.get(field)!r}")
-        report = compare(entries(current), entries(body))
+        report = compare(entries(current), entries(body), _rules(current))
         if report.clean:
             print("The proposal matches the current baseline: nothing would change.")
         else:
@@ -531,6 +556,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--force", action="store_true", help="overwrite an existing baseline")
     p.add_argument("--propose", metavar="FILE",
                    help="write an UNSIGNED proposal instead, to sign on a trusted machine with 'fim sign'")
+    p.add_argument("--severity", action="append", default=[], metavar="RULE",
+                   help="your own severity rule, LEVEL:KIND:PATTERN, e.g. critical:added:*.php "
+                        "(repeatable; checked before the built-in defaults)")
     p.add_argument("--diff", action="append", default=[], metavar="PATTERN",
                    help="keep trusted copies of matching small text files, to show WHAT changed, "
                         "e.g. '*.conf' or 'config/' (repeatable; copies may contain secrets)")
@@ -544,6 +572,8 @@ def main(argv: list[str] | None = None) -> int:
                             "secrets come from environment variables, see README)")
         p.add_argument("--alert-diffs", action="store_true",
                        help="include diffs in alerts (off by default: they reveal file contents)")
+        p.add_argument("--alert-min", choices=sev.LEVELS, default="low", metavar="LEVEL",
+                       help="only alert at or above this severity: low, medium, high or critical (default low)")
         p.add_argument("--env-file", metavar="FILE",
                        help="load KEY=VALUE settings (webhook links, passwords) from a file only you can read")
 

@@ -110,7 +110,8 @@ def _as_verifier(key_or_verifier):
     return HmacVerifier(key_or_verifier) if isinstance(key_or_verifier, (bytes, bytearray)) else key_or_verifier
 
 
-def make_body(root: Path, files: dict[str, Entry], ignore: list[str], diff: list[str] | None = None) -> dict:
+def make_body(root: Path, files: dict[str, Entry], ignore: list[str], diff: list[str] | None = None,
+              severity: list[str] | None = None) -> dict:
     return {
         "format": FORMAT,
         "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -118,6 +119,7 @@ def make_body(root: Path, files: dict[str, Entry], ignore: list[str], diff: list
         "algorithm": "sha256",
         "ignore": list(ignore),
         "diff": list(diff or []),   # which files keep a trusted copy for diffs (signed, so it can't be switched off quietly)
+        "severity": list(severity or []),   # your severity rules (signed, so they can't be quietly downgraded)
         "files": {path: e.to_dict() for path, e in sorted(files.items())},
     }
 
@@ -126,9 +128,10 @@ def sign_body(body: dict, signer) -> dict:
     return {**body, "signature": _as_signer(signer).signature(_canonical(body))}
 
 
-def build(root: Path, files: dict[str, Entry], ignore: list[str], key, diff: list[str] | None = None) -> dict:
+def build(root: Path, files: dict[str, Entry], ignore: list[str], key, diff: list[str] | None = None,
+          severity: list[str] | None = None) -> dict:
     """`key` is an HMAC secret (bytes) or a signer object (e.g. Ed25519)."""
-    return sign_body(make_body(root, files, ignore, diff), key)
+    return sign_body(make_body(root, files, ignore, diff, severity), key)
 
 
 def signature_alg(data: dict) -> str | None:

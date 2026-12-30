@@ -37,6 +37,7 @@ class Event:
     detail: str = ""
     time: float = 0.0
     diff: list[str] | None = None
+    severity: str = ""         # critical / high / medium / low
 
 
 class Watcher:
@@ -44,7 +45,7 @@ class Watcher:
 
     def __init__(self, root: Path, baseline: dict[str, Entry], ignore: list[str],
                  excluded: set[Path], emit: Callable[[Event], None], clock=time.time,
-                 differ: Callable[[str, str | None], list[str] | None] | None = None):
+                 differ: Callable[[str, str | None], list[str] | None] | None = None, rules=None):
         self.root = Path(root).resolve()
         self.baseline = baseline
         self.ignore = ignore
@@ -53,6 +54,7 @@ class Watcher:
         self.clock = clock
         self.reported: dict[str, tuple] = {}   # path -> changes last reported for it
         self.differ = differ                    # (path, trusted sha256) -> diff lines, or None
+        self.rules = rules or []                # severity rules from the signed baseline
 
     # -- turning OS paths into baseline keys ---------------------------------
 
@@ -88,7 +90,7 @@ class Watcher:
     def _settle(self, key: str, current: Entry | None) -> None:
         before = {key: self.baseline[key]} if key in self.baseline else {}
         after = {key: current} if current is not None else {}
-        changes = compare(before, after).changes
+        changes = compare(before, after, self.rules).changes
         signature = tuple((c.kind, c.detail) for c in changes)
         if signature == self.reported.get(key, ()):
             return                                   # nothing new to say about this path
@@ -98,10 +100,10 @@ class Watcher:
                 diff = None
                 if c.kind == "modified" and self.differ and key in self.baseline:
                     diff = self.differ(key, self.baseline[key].sha256)
-                self.emit(Event(c.kind, c.path, c.detail, now, diff))
+                self.emit(Event(c.kind, c.path, c.detail, now, diff, c.severity))
             self.reported[key] = signature
         else:
-            self.emit(Event("restored", key, "back to its trusted state", now))
+            self.emit(Event("restored", key, "back to its trusted state", now, None, "low"))
             self.reported.pop(key, None)
 
     def check_paths(self, paths: Iterable[str | os.PathLike]) -> None:
@@ -149,13 +151,13 @@ class BaselineGuard:
         try:
             self.verify()
             if self.alerted:
-                emit(Event("info", str(self.path), "baseline signature is valid again", clock()))
+                emit(Event("info", str(self.path), "baseline signature is valid again", clock(), None, "low"))
                 self.alerted = False
         except Exception as exc:  # noqa: BLE001  any failure here means "can't trust it"
             if not self.alerted:
                 reason = str(exc).replace("TAMPER WARNING: ", "", 1)
                 emit(Event("tamper", str(self.path),
-                           f"{reason} Still watching with the trusted copy loaded at startup.", clock()))
+                           f"{reason} Still watching with the trusted copy loaded at startup.", clock(), None, "critical"))
                 self.alerted = True
 
 

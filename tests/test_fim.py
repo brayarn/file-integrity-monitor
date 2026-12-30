@@ -199,7 +199,7 @@ def test_cli_json_output(site, tmp_path, capsys):
     capsys.readouterr()
     assert run("check", *b, "--json") == 1
     result = json.loads(capsys.readouterr().out)
-    assert result["clean"] is False and result["changes"] == [{"kind": "added", "path": "new.txt", "detail": "file"}]
+    assert result["clean"] is False and result["changes"] == [{"severity": "low", "kind": "added", "path": "new.txt", "detail": "file"}]
 
 
 def test_cli_tamper_exit_code(site, tmp_path, capsys):

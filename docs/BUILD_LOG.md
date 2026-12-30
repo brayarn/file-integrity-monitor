@@ -220,6 +220,33 @@ on Linux and macOS or Task Scheduler on Windows.
 every path. It found the change, appended a timestamped report to the log, and sent the alert using the webhook
 from the private env file. To confirm the injection test is real, I removed the quoting: the test failed.
 
+## Step 12 (v0.7): Severity levels
+
+Not every change matters equally: a new script in an uploads folder is an emergency; an edited logo isn't.
+
+```text
+[CRITICAL] PERMISSIONS   run.sh  (0o644 -> 0o4755  [RISKY: now setuid])
+[CRITICAL] ADDED         uploads/shell.php  (file)
+[HIGH]     MODIFIED      config/app.conf  (12 -> 11 bytes)
+[HIGH]     DELETED       index.html  (file)          <- raised by a custom rule
+[MEDIUM]   ADDED         about.html  (file)
+[LOW]      MODIFIED      images/logo.png  (4 -> 4 bytes)
+```
+
+- **Built-in defaults** encode what attackers actually do. *Critical:* scripts dropped in upload folders (the
+  classic web-shell drop), setuid or world-writable changes, and edits to the files people use to get in or lock
+  others out (`authorized_keys`, `.htaccess`, `sudoers`, shell start-up files). *High:* new executables, config
+  edits, files swapped for symlinks
+- **Custom rules** (`--severity critical:modified:*.conf`) are checked first, in order
+- **Attackers can't downgrade them.** The rules live in the signed baseline, so `["low:any:*"]` is a TAMPER
+  WARNING. `fim sign` warns when a proposal changes them. Risky permissions and tampering are always critical,
+  whatever the rules say
+- **Alert thresholds:** `--alert-min high` cuts the noise, but tamper warnings always get through and critical
+  changes skip the batching delay
+
+**The design question:** which levels must never depend on configuration? Anything an attacker would most like to
+hide (tampering, privilege escalation) is fixed in code, so a mistaken or malicious rule can't silence it.
+
 ## What I learned
 
 - A hash tells you *that* something changed; a signature tells you whether you can trust the record of what it was
@@ -231,6 +258,7 @@ from the private env file. To confirm the injection test is real, I removed the 
 - Separate "can check" from "can approve": put only the public key where attackers might be
 - Never let data choose how it gets verified
 - Automation runs in a different world from your terminal (no PATH, no secrets, a different folder): test it there
+- Configuration is attack surface too: protect it like data, and hard-code the alarms that must never be silenced
 
 ## Screenshots to capture for the post
 
@@ -240,4 +268,5 @@ from the private env file. To confirm the injection test is real, I removed the 
 - [ ] A Discord alert for a simulated attack, including the harmless-looking malicious file name
 - [ ] A diff showing `listen=0.0.0.0` and `db_password=[REDACTED]`, and the visible escape-code markers
 - [ ] The algorithm-confusion attack ending in TAMPER WARNING, and `fim sign --against` showing `ADDED shell.php`
+- [ ] A `check` report sorted by severity, critical first
 - [ ] The Actions tab with every job green
