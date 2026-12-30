@@ -34,7 +34,9 @@ from . import severity as sev
 from . import report as reporting
 from . import heartbeat as beats
 from . import profiles as profiling
+from . import progress as progressing
 from .scanner import common_root, expand_targets, scan_targets
+from .scanner import default_jobs as scanner_default_jobs
 from .baseline import (FORMAT, BaselineError, build, default_key_path, entries, load_key, load_or_create_key,
                        load_verified, make_body, read_json, save, sign_body, signature_alg)
 
@@ -141,10 +143,24 @@ def _write_proposal(body: dict, path: Path) -> None:
                     encoding="utf-8")
 
 
-def _scan(data: dict, root: Path, excluded: set) -> dict:
+def _scan(data: dict, root: Path, excluded: set, args=None) -> dict:
+    jobs = getattr(args, "jobs", None)
+    bar = None
+    if args is not None and not getattr(args, "json", False) and not getattr(args, "no_progress", False):
+        bar = progressing.for_terminal()
     if data.get("targets"):
-        return scan_targets(root, data["targets"], data["ignore"], excluded)
-    return scan(root, data["ignore"], exclude_paths=excluded)
+        return scan_targets(root, data["targets"], data["ignore"], excluded, jobs=jobs, progress=bar)
+    return scan(root, data["ignore"], exclude_paths=excluded, jobs=jobs, progress=bar)
+
+
+def _jobs(text: str) -> int:
+    try:
+        n = int(text)
+    except ValueError:
+        n = 0
+    if not 1 <= n <= 64:
+        raise argparse.ArgumentTypeError("use a number from 1 to 64")
+    return n
 
 
 def _watched_paths(root: Path, targets: list[str] | None) -> list[Path]:
@@ -214,7 +230,7 @@ def cmd_init(args) -> int:
     except (pubkey.PublicKeyError, sev.SeverityError) as exc:
         print(exc)
         return 2
-    files = _scan({"targets": targets, "ignore": args.ignore}, root, _excluded(baseline_path))
+    files = _scan({"targets": targets, "ignore": args.ignore}, root, _excluded(baseline_path), args)
     if targets:
         missing = [t for t in targets if not expand_targets([t])]
         print(f"Watching {plural(len(targets) - len(missing), 'target')} under {root}"
@@ -285,7 +301,7 @@ def _load(args, extra_exclude: set | None = None):
     targets = data.get("targets")
     if targets is not None and not (isinstance(targets, list) and all(isinstance(t, str) for t in targets)):
         raise BaselineError("The baseline's target list is invalid.")
-    current = _scan(data, root, _excluded(baseline_path) | (extra_exclude or set()))
+    current = _scan(data, root, _excluded(baseline_path) | (extra_exclude or set()), args)
     return data, root, baseline_path, key_path, current
 
 
@@ -549,7 +565,8 @@ def cmd_watch(args) -> int:
         print(exc)
         return 2
     watcher = watching.Watcher(root, entries(data), data["ignore"], _excluded(baseline_path), emit,
-                               differ=_differ(data, root, baseline_path), rules=rules, targets=data.get("targets"))
+                               differ=_differ(data, root, baseline_path), rules=rules, targets=data.get("targets"),
+                               jobs=args.jobs)
     guard = watching.BaselineGuard(baseline_path, lambda: load_verified(baseline_path, verifier))
     use_events = not args.poll and watching.watchdog_available()
     how = "instant change notifications" if use_events else f"a re-scan every {args.interval:g} s"
@@ -728,6 +745,9 @@ def main(argv: list[str] | None = None) -> int:
     def common(p):
         p.add_argument("-b", "--baseline", default=DEFAULT_BASELINE, help=f"baseline file (default: {DEFAULT_BASELINE})")
         p.add_argument("--key", help="secret key file (default: your user config folder, or $FIM_KEY_FILE)")
+        p.add_argument("--jobs", type=_jobs, metavar="N",
+                       help=f"hash N files at once (default {scanner_default_jobs()} on this machine; 1 is best for old spinning disks)")
+        p.add_argument("--no-progress", action="store_true", help="never show the progress bar")
         p.add_argument("--verify-with", metavar="PUBLIC_KEY",
                        help="check a public-key-signed baseline with this public key (or $FIM_PUBLIC_KEY_FILE)")
         p.add_argument("--sign-with", metavar="PRIVATE_KEY",

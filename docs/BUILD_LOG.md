@@ -358,6 +358,34 @@ and everything was put back.
 
 **Post idea:** "Where attackers hide on Linux, and how to watch every spot," with the simulated attack as proof.
 
+## Step 17 (v0.12): Faster scans
+
+**The rule I kept:** every file is fully hashed, every time. Many tools skip files whose size and timestamp look
+unchanged, but `touch -r` resets a timestamp, so that shortcut is a hiding place. A test edits a byte, restores the
+timestamp and checks the change is still caught.
+
+**Where the speed comes from:** Python's SHA-256 releases the interpreter lock, so threads hash in parallel.
+
+**What measuring taught me:** my first version sent every file to the threads. Big files got 2× faster on a 2-core
+machine, but 20,000 small files got **4× slower**, because handing a tiny file to a thread costs more than hashing
+it. Now only files of 256 KB or more go to the threads, while the main thread does the small ones meanwhile:
+
+| Scan (2 cores) | One at a time | Parallel |
+| --- | --- | --- |
+| 400 big files (1 GB) | 2.7 s | 1.4 s |
+| 20,000 small files | 0.47 s | 0.49 s |
+| Both | 3.2 s | 1.7 s |
+| Real Linux system profile (3,640 files) | 3.1 s | 1.5 s |
+
+**Progress bar:** stderr only, interactive terminals only, measured by bytes (by file count, the estimate said
+"136 s left" for a 3-second scan, because the big files came first), redrawn at most 10 times a second, and it
+never shows file names.
+
+**Bonus:** while re-checking the real system baseline, the monitor caught four browser policy files that this
+machine's own setup had rewritten in the meantime: a genuine change by something else.
+
+**Post idea:** "I made my scanner 4× slower by making it parallel," and what measuring taught me.
+
 ## What I learned
 
 - A hash tells you *that* something changed; a signature tells you whether you can trust the record of what it was
@@ -374,6 +402,8 @@ and everything was put back.
 - A monitor can't report its own death: the alarm for "monitoring stopped" has to live somewhere else
 - Check every output path for attacker input: three were safe and the fourth, the plain terminal, wasn't
 - What to watch is a security decision in itself: start from where attackers persist, not from what's easy to scan
+- Measure before believing an optimisation: "parallel" made small files 4× slower until the work was split properly
+- Never buy speed with a shortcut an attacker can use: hash faster, don't hash less
 
 ## Screenshots to capture for the post
 

@@ -294,6 +294,30 @@ update, review the changes and run `fim update`.
 that is itself a link is recorded as a link, not followed (on macOS, `/etc` is a link to `/private/etc`).
 Windows Registry Run keys aren't files, so they're out of reach.
 
+### Big folders: parallel hashing and a progress bar
+
+Every file is fully hashed on every check. There's deliberately no "skip it if the size and timestamp look the
+same" shortcut, because an attacker can reset a timestamp with one command (`touch -r`). The speed comes from
+hashing several big files at once instead:
+
+| 1.1 GB: 400 big files + 20,000 small ones, on a 2-core machine | Time |
+| --- | --- |
+| One at a time (`--jobs 1`) | 3.2 s |
+| In parallel (default) | 1.7 s |
+
+More cores help more, up to the speed of the disk. Small files are hashed by the main thread meanwhile: for them a
+thread costs more than the hashing (I measured parallel small files at 4× *slower* before splitting the work).
+Use `--jobs 1` on an old spinning disk, where reading several files at once makes it seek back and forth.
+
+In an interactive terminal, scans that take more than half a second show a progress bar on stderr:
+
+```text
+Scanning  58% [#############...........] 242/20,400 files, 577.0 MB, 336.4 MB/s  about 1 s left
+```
+
+It's measured by bytes, so a few huge files don't wreck the estimate. It never appears in pipes, cron logs or
+`--json` output, never shows file names, and `--no-progress` turns it off.
+
 ### Owner changes and disguised names
 
 Attackers don't only edit files. They also change who owns them, and they name new files so a person looking at a
@@ -485,6 +509,7 @@ python -m fim update          # shows the changes and asks you to type 'yes'
 | `--heartbeat` | Check in with a monitoring service at `$FIM_HEARTBEAT_URL` (`check`, `watch`, `schedule`, `alert-test`) |
 | `check --expect-every 1h` | Report a MONITOR GAP if the previous check was much longer ago |
 | `check --stamp` | Start the output with the date and time |
+| `--jobs N`, `--no-progress` | Hash N files at once (1 to 64); hide the progress bar |
 | `-b FILE` | Use a baseline somewhere other than `./fim-baseline.json` |
 | `--key FILE`, or `FIM_KEY_FILE` | Use a key somewhere other than your user config folder |
 
@@ -519,6 +544,7 @@ file-integrity-monitor/
 │   ├── heartbeat.py   # check-ins with an outside service, and gap detection
 │   ├── names.py       # hidden files, double extensions and other disguised names
 │   ├── profiles.py    # linux-system, windows-startup and wordpress
+│   ├── progress.py    # the progress bar (terminal only)
 │   └── cli.py         # init / check / update
 ├── tests/
 │   ├── test_fim.py    # every change type, every tamper attempt
@@ -531,7 +557,8 @@ file-integrity-monitor/
 │   ├── test_report.py   # HTML report content, and XSS attempts through file names
 │   ├── test_heartbeat.py # check-ins, gaps, a deleted record, and URLs kept secret
 │   ├── test_names.py    # owner changes, disguised names, and escape codes in output
-│   └── test_targets.py  # several targets, wildcards, signed target lists, profiles
+│   ├── test_targets.py  # several targets, wildcards, signed target lists, profiles
+│   └── test_speed.py    # parallel = serial, same-size-and-time edits, the progress bar
 └── docs/BUILD_LOG.md  # step-by-step build notes
 ```
 

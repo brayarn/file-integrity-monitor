@@ -46,7 +46,8 @@ class Watcher:
     def __init__(self, root: Path, baseline: dict[str, Entry], ignore: list[str],
                  excluded: set[Path], emit: Callable[[Event], None], clock=time.time,
                  differ: Callable[[str, str | None], list[str] | None] | None = None, rules=None,
-                 targets: list[str] | None = None):
+                 targets: list[str] | None = None, jobs: int | None = None):
+        self.jobs = jobs
         self.targets = list(targets or [])      # several folders/files in one baseline (root = their common parent)
         self.root = Path(os.path.abspath(root)) if self.targets else Path(root).resolve()
         self.target_keys = target_keys(self.root, self.targets) if self.targets else None
@@ -84,8 +85,8 @@ class Watcher:
 
     def scan_all(self) -> dict[str, Entry]:
         if self.targets:
-            return scan_targets(self.root, self.targets, self.ignore, self.excluded)
-        return scan(self.root, self.ignore, self.excluded)
+            return scan_targets(self.root, self.targets, self.ignore, self.excluded, jobs=self.jobs)
+        return scan(self.root, self.ignore, self.excluded, jobs=self.jobs)
 
     def _skip(self, key: str) -> bool:
         if self.target_keys is not None and not within(key, self.target_keys):

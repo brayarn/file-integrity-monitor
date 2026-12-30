@@ -10,6 +10,9 @@ Security choices:
 - Content is always hashed. We never skip a file because its size and
   modified time look unchanged: an attacker can reset the modified time
   with a single command (`touch -r`).
+- Speed comes from hashing several files at once instead (threads: SHA-256
+  in Python releases the interpreter lock, so they really run in parallel),
+  never from skipping work.
 """
 
 from __future__ import annotations
@@ -19,10 +22,18 @@ import glob
 import hashlib
 import os
 import stat
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 CHUNK = 1024 * 1024
+MAX_JOBS = 64
+PARALLEL_MIN = 256 * 1024      # files at least this big are hashed in parallel
+
+
+def default_jobs() -> int:
+    # More threads than this rarely helps: the disk, not the CPU, becomes the limit
+    return max(1, min(8, os.cpu_count() or 2))
 
 
 @dataclass(frozen=True)
@@ -88,14 +99,9 @@ def describe(path: Path) -> Entry:
     return Entry(type="file", sha256=digest, size=st.st_size, mode=mode, **owner)
 
 
-def scan(root: str | os.PathLike, ignore: list[str] | None = None,
-         exclude_paths: set[Path] | None = None, prefix: str = "") -> dict[str, Entry]:
-    """Return {relative/posix/path: Entry} for everything under root.
-    `prefix` is put in front of every key (and ignore patterns see it), for scanning one target of several."""
-    root = Path(root).resolve()
-    ignore = ignore or []
-    excluded = {p.resolve() for p in (exclude_paths or set())}
-    results: dict[str, Entry] = {}
+def _collect(root: Path, ignore: list[str], excluded: set[Path], prefix: str = "") -> list[tuple[str, Path]]:
+    """Walk a folder and list (key, path) for everything to describe. Cheap: nothing is read yet."""
+    items: list[tuple[str, Path]] = []
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         here = Path(dirpath)
         rel_dir = here.relative_to(root).as_posix()
@@ -108,7 +114,7 @@ def scan(root: str | os.PathLike, ignore: list[str] | None = None,
             if is_ignored(rel + "/x", ignore) or is_ignored(rel, ignore) or (here / d) in excluded:
                 continue
             if (here / d).is_symlink():
-                results[rel] = describe(here / d)
+                items.append((rel, here / d))
                 continue
             keep.append(d)
         dirnames[:] = keep
@@ -117,8 +123,59 @@ def scan(root: str | os.PathLike, ignore: list[str] | None = None,
             rel = rel_dir + name
             if full in excluded or is_ignored(rel, ignore):
                 continue
-            results[rel] = describe(full)
-    return results
+            items.append((rel, full))
+    return items
+
+
+def describe_all(items: list[tuple[str, Path]], jobs: int | None = None, progress=None) -> dict[str, Entry]:
+    """Describe (hash) every item, several at a time. The result is the same as doing them one by one."""
+    jobs = max(1, min(MAX_JOBS, jobs or default_jobs()))
+    sizes = [0] * len(items)
+    if jobs > 1 or progress:
+        for i, (_, path) in enumerate(items):
+            try:
+                st = os.lstat(path)
+                sizes[i] = st.st_size if stat.S_ISREG(st.st_mode) else 0
+            except OSError:
+                pass
+    if progress:
+        progress.start(len(items), sum(sizes))
+
+    def one(item):
+        entry = describe(item[1])
+        if progress:
+            progress.advance(entry.size or 0)
+        return entry
+    entries: list[Entry | None] = [None] * len(items)
+    try:
+        if jobs == 1 or len(items) < 2:
+            entries = [one(i) for i in items]
+        else:
+            # Only big files go to the threads: hashing them is real work that runs in parallel. For small files
+            # the overhead of a thread costs more than the hashing, so the main thread does those meanwhile.
+            with ThreadPoolExecutor(max_workers=jobs, thread_name_prefix="fim-hash") as pool:
+                pending = []
+                for i, item in enumerate(items):
+                    if sizes[i] >= PARALLEL_MIN:
+                        pending.append((i, pool.submit(one, item)))
+                    else:
+                        entries[i] = one(item)
+                for i, future in pending:
+                    entries[i] = future.result()
+    finally:
+        if progress:
+            progress.finish()
+    return {rel: e for (rel, _), e in zip(items, entries)}
+
+
+def scan(root: str | os.PathLike, ignore: list[str] | None = None,
+         exclude_paths: set[Path] | None = None, prefix: str = "", jobs: int | None = None,
+         progress=None) -> dict[str, Entry]:
+    """Return {relative/posix/path: Entry} for everything under root.
+    `prefix` is put in front of every key (and ignore patterns see it), for scanning one target of several."""
+    root = Path(root).resolve()
+    excluded = {p.resolve() for p in (exclude_paths or set())}
+    return describe_all(_collect(root, ignore or [], excluded, prefix), jobs, progress)
 
 
 # -- several targets in one baseline ------------------------------------------------
@@ -181,18 +238,24 @@ def within(key: str, keys: list[str]) -> bool:
 
 
 def scan_targets(root: str | os.PathLike, targets: list[str], ignore: list[str] | None = None,
-                 exclude_paths: set[Path] | None = None) -> dict[str, Entry]:
+                 exclude_paths: set[Path] | None = None, jobs: int | None = None,
+                 progress=None) -> dict[str, Entry]:
     root = Path(os.path.abspath(root))     # not resolve(): on macOS /etc is a link to /private/etc
     ignore = ignore or []
     excluded = {p.resolve() for p in (exclude_paths or set())}
-    results: dict[str, Entry] = {}
+    items: list[tuple[str, Path]] = []
+    seen: set[str] = set()
     for p in expand_targets(targets):
         rel = p.relative_to(root).as_posix()
         rel = "" if rel == "." else rel
         if p.resolve() in excluded or (rel and is_ignored(rel, ignore)):
             continue
         if p.is_dir() and not p.is_symlink():
-            results.update(scan(p, ignore, excluded, prefix=rel + "/" if rel else ""))
-        elif rel:
-            results[rel] = describe(p)
-    return results
+            found = _collect(p.resolve(), ignore, excluded, prefix=rel + "/" if rel else "")
+        else:
+            found = [(rel, p)] if rel else []
+        for item in found:
+            if item[0] not in seen:          # overlapping targets (e.g. /etc and /etc/ssh): each file once
+                seen.add(item[0])
+                items.append(item)
+    return describe_all(items, jobs, progress)
