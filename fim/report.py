@@ -25,7 +25,7 @@ from .severity import LEVELS
 CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'"
 
 COLORS = {"critical": "#b42318", "high": "#c4320a", "medium": "#a15c07", "low": "#475467"}
-KIND_LABELS = {"modified": "Modified", "type": "Type changed", "permissions": "Permissions",
+KIND_LABELS = {"modified": "Modified", "type": "Type changed", "permissions": "Permissions", "owner": "Owner",
                "deleted": "Deleted", "added": "Added"}
 
 

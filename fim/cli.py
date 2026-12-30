@@ -51,7 +51,7 @@ def plural(n: int, word: str) -> str:
 
 LABELS = {
     "modified": "MODIFIED", "type": "TYPE CHANGED", "permissions": "PERMISSIONS",
-    "deleted": "DELETED", "added": "ADDED",
+    "deleted": "DELETED", "added": "ADDED", "owner": "OWNER",
 }
 EVENT_LABELS = {**LABELS, "restored": "RESTORED", "tamper": "TAMPER WARNING", "info": "INFO", "gap": "MONITOR GAP"}
 
@@ -91,8 +91,9 @@ def _print_report(report: Report, as_json: bool, gap: str | None = None) -> None
               f"{'matches' if report.checked == 1 else 'match'} the trusted baseline.")
         return
     for c in report.changes:
-        detail = f"  ({c.detail})" if c.detail else ""
-        print(f"{'[' + c.severity.upper() + ']':<11}{LABELS[c.kind]:<13} {c.path}{detail}")
+        # names are attacker-chosen: escape codes and direction tricks are shown, never obeyed
+        detail = f"  ({contents.clean(c.detail)})" if c.detail else ""
+        print(f"{'[' + c.severity.upper() + ']':<11}{LABELS[c.kind]:<13} {contents.clean(c.path)}{detail}")
         _print_diff(c.diff)
     summary = ", ".join(f"{report.count_severity(level)} {level}" for level in reversed(sev.LEVELS)
                         if report.count_severity(level))
@@ -334,6 +335,8 @@ def _check(args, dispatcher, hb, expected) -> int:
     if gap and not args.json:
         print(f"[HIGH]     MONITOR GAP   {gap}\n")
     _print_report(report, args.json, gap)
+    if not args.json and _owners_missing(entries(data), current):
+        print("\nTip: this baseline doesn't record file owners yet (new in v0.10). Run 'fim update' to add them.")
     _write_html(args, report, root=str(root), baseline=str(baseline_path), signature=_signature_label(data),
                 notes=[f"MONITOR GAP: {gap}"] if gap else None)
     now = time.time()
@@ -377,20 +380,32 @@ def cmd_alert_test(args) -> int:
     return 1 if failures or hb_failed else 0
 
 
+def _owners_missing(old: dict, current: dict) -> bool:
+    """A baseline from before v0.10 has no owners, so owner changes can't be detected yet."""
+    return any(e.uid is None for e in old.values()) and any(e.uid is not None for e in current.values())
+
+
 def cmd_update(args) -> int:
     try:
         data, root, baseline_path, key_path, current = _load(args)
     except BaselineError as exc:
         print(exc)
         return 2
-    report = compare(entries(data), current, _rules(data))
+    old = entries(data)
+    report = compare(old, current, _rules(data))
+    question = "\nAccept ALL of these changes as the new trusted state? Type 'yes': "
     if report.clean:
-        print("Nothing changed; the baseline is already up to date.")
-        return 0
-    _attach_diffs(report, data, root, baseline_path)
-    _print_report(report, as_json=False)
+        if not _owners_missing(old, current):
+            print("Nothing changed; the baseline is already up to date.")
+            return 0
+        print("No files changed, but this baseline was made before file owners were recorded.\n"
+              "Recording them now trusts the CURRENT owners, so check them first (ls -l).")
+        question = "\nRecord the current owners as trusted? Type 'yes': "
+    else:
+        _attach_diffs(report, data, root, baseline_path)
+        _print_report(report, as_json=False)
     if not args.yes and not args.propose:   # a proposal approves nothing, so there's nothing to confirm
-        answer = input("\nAccept ALL of these changes as the new trusted state? Type 'yes': ").strip().lower()
+        answer = input(question).strip().lower()
         if answer != "yes":
             print("Not updated.")
             return 1
@@ -452,9 +467,9 @@ def cmd_watch(args) -> int:
                               "detail": event.detail,
                               **({"diff": event.diff} if event.diff else {})}), flush=True)
         else:
-            detail = f"  ({event.detail})" if event.detail else ""
+            detail = f"  ({contents.clean(event.detail)})" if event.detail else ""
             level = f"[{event.severity.upper()}]" if event.severity else ""
-            print(f"{stamp}  {level:<11}{EVENT_LABELS[event.kind]:<14} {event.path}{detail}", flush=True)
+            print(f"{stamp}  {level:<11}{EVENT_LABELS[event.kind]:<14} {contents.clean(event.path)}{detail}", flush=True)
             _print_diff(event.diff, indent=" " * 48)
 
     try:

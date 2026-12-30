@@ -301,6 +301,33 @@ imitating the heartbeat, which is much harder than `kill`.
 
 **Post idea:** "How I'd defeat my own monitor: step 1, turn it off." Then show the alert from the outside service.
 
+## Step 15 (v0.10): Owner changes and disguised file names
+
+**What:** file owners and groups are now part of the signed baseline (Linux and macOS), and every new file's name
+is checked for tricks meant to fool a human reading a listing.
+
+**Why owners:** `chown www-data app.conf` changes no content and no permissions, so earlier versions missed it,
+but it hands the file to the web server, so a hacked site can rewrite it. And a setuid program whose owner becomes
+root is a root shell: that's flagged RISKY and is always critical.
+
+**Name tricks detected:** hidden files (critical if they can run as code), double extensions (`invoice.pdf.php`),
+direction-changing Unicode (`report\u202efdp.exe` displays as `reportexe.pdf`), invisible characters, trailing
+dots or spaces, and control characters. Disguises are critical and no rule can lower them. Hidden files can be
+lowered, because `.htaccess` and `.well-known/` are normal.
+
+**A bug I found while building it:** the terminal output printed file names as-is. A file named with terminal
+escape codes (`ok\x1b[2K\rnothing-to-see.txt`) erased the start of its own line, so you'd only see a harmless
+name. The diffs, alerts and HTML report already escaped names. The plain terminal output didn't, and now it does.
+
+**Upgrade path:** older baselines have no owners recorded, so nothing is compared (no false alarms). `check` shows
+a tip, and `update` offers to record the current owners, with a warning to check them first.
+
+**Testing:** owner changes are tested with real `chown` when the tests run as root, and with simulated entries
+otherwise (GitHub's runners aren't root). The suite also ran as a normal user.
+
+**Post idea:** "Can you spot the malware?" Show a listing with `invoice.pdf.php` and `reportexe.pdf`, then the
+report flagging both.
+
 ## What I learned
 
 - A hash tells you *that* something changed; a signature tells you whether you can trust the record of what it was
@@ -315,6 +342,7 @@ imitating the heartbeat, which is much harder than `kill`.
 - Configuration is attack surface too: protect it like data, and hard-code the alarms that must never be silenced
 - Output is attack surface too: anything shown in a browser needs escaping, and a second layer for the day escaping fails
 - A monitor can't report its own death: the alarm for "monitoring stopped" has to live somewhere else
+- Check every output path for attacker input: three were safe and the fourth, the plain terminal, wasn't
 
 ## Screenshots to capture for the post
 
@@ -327,4 +355,5 @@ imitating the heartbeat, which is much harder than `kill`.
 - [ ] A `check` report sorted by severity, critical first
 - [ ] The HTML report, with a hostile file name shown harmlessly as text
 - [ ] A healthchecks.io "down" alert after stopping the scheduled check, and a MONITOR GAP line
+- [ ] `ls` showing a harmless-looking listing, then `fim check` flagging the disguised names and the owner change
 - [ ] The Actions tab with every job green

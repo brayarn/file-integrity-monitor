@@ -9,16 +9,18 @@ Each change gets a level: critical, high, medium or low.
   downgrade "new PHP file" to "low" to stay under the alert threshold.
 - Risky permission changes (setuid, world-writable) are always critical:
   no rule can lower them, and neither can a tampered baseline.
+- So are new files with disguised names (double extensions, direction-changing characters).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
+from . import names
 from .scanner import is_ignored
 
 LEVELS = ["low", "medium", "high", "critical"]          # lowest first
-KINDS = {"added", "deleted", "modified", "permissions", "type", "any"}
+KINDS = {"added", "deleted", "modified", "permissions", "owner", "type", "any"}
 
 SCRIPTS = ["*.php", "*.php[0-9]", "*.phtml", "*.phar", "*.jsp", "*.jspx", "*.asp", "*.aspx", "*.cgi", "*.pl",
            "*.py", "*.rb", "*.sh", "*.bash", "*.ps1", "*.bat", "*.cmd", "*.vbs", "*.exe", "*.dll", "*.so",
@@ -74,6 +76,8 @@ def default_level(kind: str, path: str, detail: str) -> str:
         return "critical"
     if kind == "type":
         return "high"               # e.g. a file swapped for a symlink to somewhere else
+    if kind == "owner":
+        return "high"               # e.g. a config handed to the web server's user, so a hacked site can rewrite it
     if kind in ("added", "modified") and is_ignored(path, SCRIPTS):
         return "high"
     if kind == "modified" and is_ignored(path, CONFIG):
@@ -90,12 +94,16 @@ def classify(kind: str, path: str, detail: str = "", rules: list[Rule] | None = 
         return "low"
     if kind == "gap":
         return "high"               # the monitor was down: fixed in code, like tamper
-    if kind == "permissions" and "RISKY" in detail:
+    if kind in ("permissions", "owner") and "RISKY" in detail:
         return "critical"           # never lowered by a rule
+    if kind == "added" and names.forced_level(path):
+        return "critical"           # a disguised name: never lowered by a rule
     for rule in rules or []:
         if rule.matches(kind, path):
             return rule.level
-    return default_level(kind, path, detail)
+    level = default_level(kind, path, detail)
+    floor = names.floor_level(path) if kind == "added" else None
+    return floor if floor and rank(floor) < rank(level) else level
 
 
 def at_least(level: str, minimum: str) -> bool:

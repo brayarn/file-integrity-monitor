@@ -31,13 +31,15 @@ class Entry:
     size: int | None = None
     mode: str | None = None   # permission bits, e.g. "0o644"
     target: str | None = None # where a symlink points
+    uid: int | None = None    # owner (Linux/macOS only; Windows has no simple equivalent)
+    gid: int | None = None    # group
 
     def to_dict(self) -> dict:
         return {k: v for k, v in asdict(self).items() if v is not None}
 
     @classmethod
     def from_dict(cls, d: dict) -> "Entry":
-        return cls(**{k: d.get(k) for k in ("type", "sha256", "size", "mode", "target")})
+        return cls(**{k: d.get(k) for k in ("type", "sha256", "size", "mode", "target", "uid", "gid")})
 
 
 def hash_file(path: str | os.PathLike) -> str:
@@ -69,19 +71,20 @@ def describe(path: Path) -> Entry:
     except OSError:
         return Entry(type="unreadable")
     mode = oct(stat.S_IMODE(st.st_mode))
+    owner = {} if os.name == "nt" else {"uid": st.st_uid, "gid": st.st_gid}
     if stat.S_ISLNK(st.st_mode):
         try:
             target = os.readlink(path)
         except OSError:
             target = None
-        return Entry(type="symlink", mode=mode, target=target)
+        return Entry(type="symlink", mode=mode, target=target, **owner)
     if not stat.S_ISREG(st.st_mode):
-        return Entry(type="other", mode=mode)
+        return Entry(type="other", mode=mode, **owner)
     try:
         digest = hash_file(path)
     except OSError:
-        return Entry(type="unreadable", size=st.st_size, mode=mode)
-    return Entry(type="file", sha256=digest, size=st.st_size, mode=mode)
+        return Entry(type="unreadable", size=st.st_size, mode=mode, **owner)
+    return Entry(type="file", sha256=digest, size=st.st_size, mode=mode, **owner)
 
 
 def scan(root: str | os.PathLike, ignore: list[str] | None = None,

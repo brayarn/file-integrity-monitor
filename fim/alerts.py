@@ -41,7 +41,7 @@ from .watch import Event
 LABELS = {
     "modified": "MODIFIED", "type": "TYPE CHANGED", "permissions": "PERMISSIONS",
     "deleted": "DELETED", "added": "ADDED", "restored": "RESTORED", "tamper": "TAMPER WARNING", "info": "INFO",
-    "gap": "MONITOR GAP",
+    "gap": "MONITOR GAP", "owner": "OWNER",
 }
 MAX_LINES = 15
 MAX_NAME = 200

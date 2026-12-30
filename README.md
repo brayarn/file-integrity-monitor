@@ -21,8 +21,8 @@ $ python -m fim check
 
 ## How it works
 
-1. **`fim init`** walks a folder and records a SHA-256 fingerprint, size and permissions for every file. That is
-   the *baseline*.
+1. **`fim init`** walks a folder and records a SHA-256 fingerprint, size, permissions and owner for every file.
+   That is the *baseline*.
 2. **`fim check`** fingerprints everything again and compares. Change one byte of a file and its fingerprint is
    completely different.
 3. **`fim update`** accepts the current state as the new trusted baseline, after you've reviewed the changes.
@@ -31,6 +31,8 @@ $ python -m fim check
 6. **`--diff`** shows *what* changed inside text files, not just that they changed.
 7. **Severity levels** put the emergencies first: a web shell is critical, an edited logo is low.
 8. **Public-key signatures** (optional) mean the watched machine can check the baseline but never forge one.
+9. **Owner changes and disguised file names** are flagged: a config handed to the web server's user, a hidden
+   `.cache.php`, an `invoice.pdf.php`.
 
 ### The part most tutorials skip: protecting the baseline
 
@@ -220,12 +222,12 @@ Every change gets a level, and reports list the most severe first:
 | Level | Built-in examples |
 | --- | --- |
 | **Critical** | A new script in an uploads folder (`uploads/shell.php`); a setuid or world-writable change; any change to `authorized_keys`, `.htaccess`, `sudoers`, `.bashrc`; a tampered baseline |
-| **High** | New or changed executables and scripts (`.exe`, `.php`, `.sh`...); edited config files (`.conf`, `.yaml`, `.env`...); a file swapped for a symlink |
+| **High** | New or changed executables and scripts (`.exe`, `.php`, `.sh`...); edited config files (`.conf`, `.yaml`, `.env`...); a file swapped for a symlink; a change of owner or group; a new hidden file |
 | **Medium** | Anything else |
 | **Low** | Images, fonts, logs, plain text and documents; a file put back (RESTORED) |
 
 Add your own rules when you create the baseline: `LEVEL:KIND:PATTERN`, checked in order before the defaults.
-KIND is `added`, `deleted`, `modified`, `permissions`, `type` or `any`:
+KIND is `added`, `deleted`, `modified`, `permissions`, `owner`, `type` or `any`:
 
 ```bash
 python -m fim init demo-site --force \
@@ -239,6 +241,40 @@ python -m fim init demo-site --force \
 - **Some things can't be lowered:** risky permission changes and tampering are always critical, whatever the rules say
 - **Alert only on what matters:** `--alert-min high` sends alerts for high and critical changes only. Critical ones
   are always sent at once, and tamper warnings are always sent
+
+### Owner changes and disguised names
+
+Attackers don't only edit files. They also change who owns them, and they name new files so a person looking at a
+listing misses them. On Linux and macOS each file's owner and group are recorded:
+
+```text
+[CRITICAL] OWNER         run.sh  (owner alice (1001) -> root (0)  [RISKY: a setuid file now runs as root (0)])
+[HIGH]     OWNER         config/app.conf  (owner root (0) -> www-data (33))
+```
+
+The second line is a classic: once the config belongs to the web server's user, a hacked website can rewrite it.
+
+New files are also checked for names built to fool a human:
+
+| Trick | Example | Level |
+| --- | --- | --- |
+| Hidden file (`ls` doesn't show it) | `uploads/.cache.php` | critical if it can run as code, otherwise high |
+| Double extension | `invoice.pdf.php` looks like a PDF, runs as PHP | critical, can't be lowered |
+| Direction-changing Unicode | `report\u202efdp.exe` is *displayed* as `reportexe.pdf` | critical, can't be lowered |
+| Invisible characters | `a\u200bdmin.html` looks identical to `admin.html` | high |
+| Trailing dot or space | `shell.php.` is opened as `shell.php` on Windows | high |
+| Control characters | a name containing terminal escape codes | high |
+
+**The output can't be fooled either:** every name is printed with escape codes and direction tricks shown as text
+(`\x1b`, `\u202e`), never obeyed, in the terminal, alerts and HTML report alike. Without that, a file named with
+terminal escape codes could erase its own line from your screen.
+
+Some hidden files are normal (`.htaccess`, `.well-known/`), so their level can be lowered with a rule such as
+`--severity 'low:added:.well-known/'`. Disguises can't be lowered: there's no innocent reason for one.
+
+**Upgrading from an older version:** older baselines have no owners recorded. `fim check` shows a tip, and
+`fim update` offers to record them. Check them first (`ls -l`), because recording them trusts the current owners.
+Windows has no simple owner equivalent, so owners aren't tracked there.
 
 ### HTML report
 
@@ -427,6 +463,7 @@ file-integrity-monitor/
 │   ├── severity.py    # critical / high / medium / low: defaults and your signed rules
 │   ├── report.py      # the HTML report, with every file name escaped
 │   ├── heartbeat.py   # check-ins with an outside service, and gap detection
+│   ├── names.py       # hidden files, double extensions and other disguised names
 │   └── cli.py         # init / check / update
 ├── tests/
 │   ├── test_fim.py    # every change type, every tamper attempt
@@ -437,7 +474,8 @@ file-integrity-monitor/
 │   ├── test_schedule.py # schedules: quoting, command injection, keeping other cron jobs
 │   ├── test_severity.py # levels, rule order, and attempts to downgrade them
 │   ├── test_report.py   # HTML report content, and XSS attempts through file names
-│   └── test_heartbeat.py # check-ins, gaps, a deleted record, and URLs kept secret
+│   ├── test_heartbeat.py # check-ins, gaps, a deleted record, and URLs kept secret
+│   └── test_names.py    # owner changes, disguised names, and escape codes in output
 └── docs/BUILD_LOG.md  # step-by-step build notes
 ```
 
