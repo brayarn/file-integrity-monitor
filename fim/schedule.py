@@ -93,8 +93,13 @@ def cron_timing(amount: int, unit: str, seed: str) -> str:
 # -- the command ----------------------------------------------------------------------------
 
 def check_args(baseline: Path, alerts: list[str], env_file: Path | None, verify_with: Path | None,
-               key: Path | None, python: str | None = None) -> list[str]:
+               key: Path | None, python: str | None = None, every: str | None = None,
+               heartbeat: bool = False) -> list[str]:
     args = [python or sys.executable, "-m", "fim", "check", "--stamp", "-b", str(baseline.resolve())]
+    if every:
+        args += ["--expect-every", every]       # so each run notices if earlier runs didn't happen
+    if heartbeat:
+        args += ["--heartbeat"]
     for a in alerts:
         args += ["--alert", a]
     if env_file:

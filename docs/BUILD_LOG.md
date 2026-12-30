@@ -270,6 +270,37 @@ from a file name and no network request was made.
 **Post idea:** "The report is part of the attack surface too." Show the hostile file names, then the report
 showing them harmlessly as text.
 
+## Step 14 (v0.9): Heartbeat: noticing when the monitor stops
+
+**The problem:** every earlier step assumes the monitor is running. The easiest attack on a monitor isn't
+fooling it, it's switching it off: delete the cron line, kill the process. Nothing on the machine can report its
+own death, so the alarm has to live somewhere else.
+
+**What I built:**
+- **Check-ins (a dead man's switch):** `--heartbeat` pings a monitoring service such as healthchecks.io after every
+  run, or after every full re-scan in `watch`. If the pings stop, the service alerts you. Tamper warnings and errors
+  ping `.../fail` so they're reported at once
+- **Gap detection:** `--expect-every 1h` records each run and reports a **MONITOR GAP** (fixed at high severity)
+  if the previous run was too long ago. `fim schedule` adds it automatically
+- **Deleting the record doesn't hide a gap:** a missing record with an old baseline is reported too
+
+**Security choices:**
+- **The check-in URL is a secret** (anyone with it can fake check-ins), so it only comes from the environment or a
+  private env file. `fim schedule` refuses a URL that only exists in the terminal and never writes it into the job
+- **Check-ins contain counts, never file names,** because they go to a third party
+- **HTTPS only** (plain http only to this machine)
+- **A failed check-in never changes the result** and never stops `watch`: detection carries on, the warning goes
+  to stderr, and the service reports the missed check-in
+- **A tampered run isn't recorded** as a successful check
+
+**Tested end to end** against a local stand-in for the monitoring service: normal runs, a 7-hour gap, a deleted
+record, a tampered baseline (sent to `/fail`), watch-mode check-ins, and the service going down.
+
+**Honest limit:** an attacker with full control can read the URL and fake check-ins. That takes noticing and
+imitating the heartbeat, which is much harder than `kill`.
+
+**Post idea:** "How I'd defeat my own monitor: step 1, turn it off." Then show the alert from the outside service.
+
 ## What I learned
 
 - A hash tells you *that* something changed; a signature tells you whether you can trust the record of what it was
@@ -283,6 +314,7 @@ showing them harmlessly as text.
 - Automation runs in a different world from your terminal (no PATH, no secrets, a different folder): test it there
 - Configuration is attack surface too: protect it like data, and hard-code the alarms that must never be silenced
 - Output is attack surface too: anything shown in a browser needs escaping, and a second layer for the day escaping fails
+- A monitor can't report its own death: the alarm for "monitoring stopped" has to live somewhere else
 
 ## Screenshots to capture for the post
 
@@ -294,4 +326,5 @@ showing them harmlessly as text.
 - [ ] The algorithm-confusion attack ending in TAMPER WARNING, and `fim sign --against` showing `ADDED shell.php`
 - [ ] A `check` report sorted by severity, critical first
 - [ ] The HTML report, with a hostile file name shown harmlessly as text
+- [ ] A healthchecks.io "down" alert after stopping the scheduled check, and a MONITOR GAP line
 - [ ] The Actions tab with every job green

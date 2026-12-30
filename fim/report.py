@@ -73,7 +73,7 @@ def _diff_html(lines: list[str] | None) -> str:
 
 
 def render(report, *, root: str, baseline: str, signature: str = "", tamper: str | None = None,
-           generated: datetime | None = None) -> str:
+           generated: datetime | None = None, notes: list[str] | None = None) -> str:
     when = (generated or datetime.now().astimezone()).strftime("%Y-%m-%d %H:%M:%S %Z").strip()
     host = socket.gethostname()
     parts = [
@@ -88,6 +88,8 @@ def render(report, *, root: str, baseline: str, signature: str = "", tamper: str
         f'<p class="meta">{e(host)} · {e(when)} · folder <code>{e(root)}</code> · baseline <code>{e(baseline)}</code>'
         + (f" · signed with {e(signature)}" if signature else "") + "</p>",
     ]
+    for note in notes or []:
+        parts.append(f'<div class="status bad">{e(note)}</div>')
     if tamper:
         parts += [
             '<div class="status bad">TAMPER WARNING: the baseline failed its signature check, so nothing in it '

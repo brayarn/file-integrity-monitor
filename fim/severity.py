@@ -88,6 +88,8 @@ def classify(kind: str, path: str, detail: str = "", rules: list[Rule] | None = 
         return "critical"
     if kind == "restored":
         return "low"
+    if kind == "gap":
+        return "high"               # the monitor was down: fixed in code, like tamper
     if kind == "permissions" and "RISKY" in detail:
         return "critical"           # never lowered by a rule
     for rule in rules or []:

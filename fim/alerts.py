@@ -41,6 +41,7 @@ from .watch import Event
 LABELS = {
     "modified": "MODIFIED", "type": "TYPE CHANGED", "permissions": "PERMISSIONS",
     "deleted": "DELETED", "added": "ADDED", "restored": "RESTORED", "tamper": "TAMPER WARNING", "info": "INFO",
+    "gap": "MONITOR GAP",
 }
 MAX_LINES = 15
 MAX_NAME = 200
@@ -72,6 +73,8 @@ def summarize(events: list[Event], root: str, include_diffs: bool = False) -> tu
     host = socket.gethostname()
     what = ", ".join(f"{n} {k}" for k, n in counts.most_common())
     title = f"{'CRITICAL: ' if critical else ''}{len(changes)} file change{'s' if len(changes) != 1 else ''} on {host}"
+    if changes and all(e.kind == "gap" for e in changes):
+        title = f"Monitor gap on {host}: checks weren't running"
     ordered = sorted(events, key=lambda e: (rank(level_of(e)), e.time))
     lines = []
     for e in ordered[:MAX_LINES]:

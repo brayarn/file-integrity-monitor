@@ -171,9 +171,12 @@ def watchdog_available() -> bool:
 
 def run(watcher: Watcher, guard: BaselineGuard | None, stop: threading.Event,
         use_watchdog: bool = True, interval: float = 2.0, rescan_every: float = 300.0,
-        debounce: float = 0.5) -> str:
-    """Watch until `stop` is set. Returns which mode was used."""
+        debounce: float = 0.5, after_full=None) -> str:
+    """Watch until `stop` is set. Returns which mode was used.
+    after_full() is called after each full re-scan (used for heartbeat check-ins)."""
     watcher.full_rescan()          # report anything that changed before we started
+    if after_full:
+        after_full()
     events: queue.Queue[str] = queue.Queue()
     observer = None
     mode = "polling"
@@ -215,10 +218,15 @@ def run(watcher: Watcher, guard: BaselineGuard | None, stop: threading.Event,
                 if time.monotonic() - last_full >= rescan_every:
                     watcher.full_rescan()
                     last_full = time.monotonic()
+                    if after_full:
+                        after_full()
             else:
                 stop.wait(interval)
                 if not stop.is_set():
                     watcher.full_rescan()
+                    if after_full and time.monotonic() - last_full >= rescan_every:
+                        after_full()
+                        last_full = time.monotonic()
             if guard:
                 guard.poll(watcher.emit, watcher.clock)
     finally:

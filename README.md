@@ -290,6 +290,44 @@ It uses **cron** on Linux and macOS and **Task Scheduler** on Windows:
 - **Timestamped log:** each run's output is appended to `fim-check.log` next to the baseline
 - The time within the hour is picked from the baseline's path, so many machines don't all run at :00
 
+### Know when the monitor stops (heartbeat)
+
+An attacker doesn't have to fool the checks. They can just delete the cron job or kill `fim watch`, and a monitor
+that isn't running can't warn anyone. So the warning has to come from outside:
+
+**1. Check-ins (a "dead man's switch").** Create a free check at a service such as
+[healthchecks.io](https://healthchecks.io) with the same period as your schedule. Each run checks in, and if the
+check-ins stop, *the service* emails or messages you. A run that hits a tamper warning or an error checks in as a
+failure, so you hear about that at once.
+
+```bash
+echo 'FIM_HEARTBEAT_URL=https://hc-ping.com/your-check-id' >> fim.env    # a secret: anyone with it can fake check-ins
+chmod 600 fim.env
+
+python -m fim alert-test --heartbeat --env-file fim.env                       # the check should turn green
+python -m fim schedule --every 1h --alert discord --heartbeat --env-file fim.env --install
+python -m fim watch --heartbeat --env-file fim.env                            # checks in after every full re-scan (5 min)
+```
+
+Check-ins carry counts only (for example "ok, 120 files checked, 1 change (1 critical)"), never file names,
+because they go to a third party. Other services work too: set `FIM_HEARTBEAT_FAIL_URL` if theirs doesn't use
+the `.../fail` convention.
+
+**2. Gap detection.** Scheduled checks also note when they ran (`--expect-every`, added for you by `fim schedule`).
+If the previous check was much longer ago than the schedule says, you get a **MONITOR GAP** (always high severity)
+in the output, the alerts and the HTML report:
+
+```text
+[HIGH]     MONITOR GAP   the previous check was 7h ago, but checks should run every 1h: the monitor wasn't running in between
+```
+
+That catches a crashed job, a machine that didn't come back after a reboot, or someone switching the monitor off
+for a while. Deleting the record to hide a gap is reported too.
+
+**What this can't do:** an attacker with full control of the machine can read the check-in URL and fake
+check-ins. Doing that means noticing the heartbeat and imitating it, which is far harder than killing a
+process, and the gap detection and the outside service together catch the common case: a monitor that quietly stopped.
+
 ### 8. Use public-key signatures (optional)
 
 ```bash
@@ -354,6 +392,8 @@ python -m fim update          # shows the changes and asks you to type 'yes'
 | `schedule --every 15m/2h/1d [--install] [--remove]` | Run `check` automatically (cron or Task Scheduler) |
 | `--env-file FILE` | Load settings such as webhook links from a file only you can read |
 | `check --html FILE` | Also write an HTML report |
+| `--heartbeat` | Check in with a monitoring service at `$FIM_HEARTBEAT_URL` (`check`, `watch`, `schedule`, `alert-test`) |
+| `check --expect-every 1h` | Report a MONITOR GAP if the previous check was much longer ago |
 | `check --stamp` | Start the output with the date and time |
 | `-b FILE` | Use a baseline somewhere other than `./fim-baseline.json` |
 | `--key FILE`, or `FIM_KEY_FILE` | Use a key somewhere other than your user config folder |
@@ -386,6 +426,7 @@ file-integrity-monitor/
 │   ├── schedule.py    # cron / Task Scheduler setup, env files with permission checks
 │   ├── severity.py    # critical / high / medium / low: defaults and your signed rules
 │   ├── report.py      # the HTML report, with every file name escaped
+│   ├── heartbeat.py   # check-ins with an outside service, and gap detection
 │   └── cli.py         # init / check / update
 ├── tests/
 │   ├── test_fim.py    # every change type, every tamper attempt
@@ -395,15 +436,16 @@ file-integrity-monitor/
 │   ├── test_pubkey.py # public-key signing, forgery and algorithm-confusion attacks
 │   ├── test_schedule.py # schedules: quoting, command injection, keeping other cron jobs
 │   ├── test_severity.py # levels, rule order, and attempts to downgrade them
-│   └── test_report.py   # HTML report content, and XSS attempts through file names
+│   ├── test_report.py   # HTML report content, and XSS attempts through file names
+│   └── test_heartbeat.py # check-ins, gaps, a deleted record, and URLs kept secret
 └── docs/BUILD_LOG.md  # step-by-step build notes
 ```
 
 ## Limitations and next steps
 
 - With the default secret key, an attacker who fully controls the machine can read the key and re-sign the
-  baseline. Public-key signatures close that gap. An attacker can still stop the monitor from running, so watch
-  for missing alerts too
+  baseline. Public-key signatures close that gap. An attacker can still stop the monitor from running: use
+  `--heartbeat` so an outside service notices
 - One folder per baseline. Use several baselines (`-b`) to watch several folders
 
 ## Responsible use

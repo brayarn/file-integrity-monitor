@@ -32,6 +32,7 @@ from . import pubkey
 from . import schedule as scheduling
 from . import severity as sev
 from . import report as reporting
+from . import heartbeat as beats
 from .baseline import (FORMAT, BaselineError, build, default_key_path, entries, load_key, load_or_create_key,
                        load_verified, make_body, read_json, save, sign_body, signature_alg)
 
@@ -52,7 +53,7 @@ LABELS = {
     "modified": "MODIFIED", "type": "TYPE CHANGED", "permissions": "PERMISSIONS",
     "deleted": "DELETED", "added": "ADDED",
 }
-EVENT_LABELS = {**LABELS, "restored": "RESTORED", "tamper": "TAMPER WARNING", "info": "INFO"}
+EVENT_LABELS = {**LABELS, "restored": "RESTORED", "tamper": "TAMPER WARNING", "info": "INFO", "gap": "MONITOR GAP"}
 
 
 def _is_inside(path: Path, root: Path) -> bool:
@@ -65,7 +66,9 @@ def _is_inside(path: Path, root: Path) -> bool:
 
 def _excluded(baseline_path: Path) -> set[Path]:
     """Our own files, never reported as changes: the baseline, its temp file and its copies folder."""
-    return {baseline_path, baseline_path.with_name(baseline_path.name + ".tmp"), contents.store_dir_for(baseline_path)}
+    state = beats.state_path(baseline_path)
+    return {baseline_path, baseline_path.with_name(baseline_path.name + ".tmp"), contents.store_dir_for(baseline_path),
+            state, state.with_name(state.name + ".tmp")}
 
 
 def _print_diff(diff: list[str] | None, indent: str = "    ") -> None:
@@ -73,11 +76,12 @@ def _print_diff(diff: list[str] | None, indent: str = "    ") -> None:
         print(f"{indent}{line}")
 
 
-def _print_report(report: Report, as_json: bool) -> None:
+def _print_report(report: Report, as_json: bool, gap: str | None = None) -> None:
     if as_json:
         print(json.dumps({
             "clean": report.clean,
             "checked": report.checked,
+            **({"monitor_gap": gap} if gap else {}),
             "changes": [{"severity": c.severity, "kind": c.kind, "path": c.path, "detail": c.detail,
                          **({"diff": c.diff} if c.diff else {})} for c in report.changes],
         }, indent=2))
@@ -252,12 +256,13 @@ def _html_path(args) -> Path | None:
     return Path(args.html).expanduser().resolve() if getattr(args, "html", None) else None
 
 
-def _write_html(args, report=None, *, root="", baseline="", signature="", tamper=None) -> None:
+def _write_html(args, report=None, *, root="", baseline="", signature="", tamper=None, notes=None) -> None:
     path = _html_path(args)
     if not path:
         return
     try:
-        reporting.write(reporting.render(report, root=root, baseline=baseline, signature=signature, tamper=tamper), path)
+        reporting.write(reporting.render(report, root=root, baseline=baseline, signature=signature, tamper=tamper,
+                                         notes=notes), path)
         if not args.json:
             print(f"HTML report written to {path} (readable only by you).")
     except OSError as exc:
@@ -269,12 +274,32 @@ def _signature_label(data: dict) -> str:
     return f"{sig.get('alg', '?')}" + (f" (key {sig['key_id']})" if sig.get("key_id") else "")
 
 
+def _heartbeat(args):
+    """Build the heartbeat from --heartbeat, or None. Raises HeartbeatError if misconfigured."""
+    return beats.Heartbeat.from_env() if getattr(args, "heartbeat", False) else None
+
+
+def _beat(hb, ok: bool, summary: str) -> None:
+    if not hb:
+        return
+    try:
+        hb.ping(ok, summary)
+    except beats.HeartbeatError as exc:
+        print(f"Warning: {exc}. Your monitoring service will report missed check-ins.", file=sys.stderr)
+
+
 def cmd_check(args) -> int:
     try:
         dispatcher = _dispatcher(args, "")
-    except alerting.AlertError as exc:
+        hb = _heartbeat(args)
+        expected = beats.parse_duration(args.expect_every) if args.expect_every else None
+    except (alerting.AlertError, beats.HeartbeatError) as exc:
         print(exc)
         return 2
+    return _check(args, dispatcher, hb, expected)
+
+
+def _check(args, dispatcher, hb, expected) -> int:
     html_path = _html_path(args)
     extra = {html_path, html_path.with_name(html_path.name + ".tmp")} if html_path else set()
     try:
@@ -286,34 +311,61 @@ def cmd_check(args) -> int:
         if dispatcher and "TAMPER" in str(exc):
             dispatcher.send([watching.Event("tamper", args.baseline, str(exc).replace("TAMPER WARNING: ", "", 1),
                                             time.time(), None, "critical")])
+        _beat(hb, False, beats.summary_for(tamper="TAMPER" in str(exc), error="failed"))
         return 2
     try:
         rules = _rules(data)
     except BaselineError as exc:
         print(exc)
+        _beat(hb, False, beats.summary_for(error="failed"))
         return 2
+    gap = None
+    if expected:
+        state = beats.state_path(baseline_path)
+        gap = beats.find_gap(state, expected, baseline_mtime=baseline_path.stat().st_mtime)
+        try:
+            beats.record_run(state)
+        except OSError as exc:
+            print(f"Warning: couldn't record this run for gap detection: {exc}", file=sys.stderr)
     report = compare(entries(data), current, rules)
     _attach_diffs(report, data, root, baseline_path)
     if getattr(args, "stamp", False) and not args.json:
         print(f"== {time.strftime('%Y-%m-%d %H:%M:%S')}  fim check {baseline_path} ==")
-    _print_report(report, args.json)
-    _write_html(args, report, root=str(root), baseline=str(baseline_path), signature=_signature_label(data))
-    if dispatcher and not report.clean:
+    if gap and not args.json:
+        print(f"[HIGH]     MONITOR GAP   {gap}\n")
+    _print_report(report, args.json, gap)
+    _write_html(args, report, root=str(root), baseline=str(baseline_path), signature=_signature_label(data),
+                notes=[f"MONITOR GAP: {gap}"] if gap else None)
+    now = time.time()
+    events = [watching.Event("gap", str(baseline_path), gap, now, None, "high")] if gap else []
+    events += [watching.Event(c.kind, c.path, c.detail, now, c.diff, c.severity) for c in report.changes]
+    if dispatcher and events:
         dispatcher.root = str(root)
-        now = time.time()
-        dispatcher.send([watching.Event(c.kind, c.path, c.detail, now, c.diff, c.severity) for c in report.changes])
+        dispatcher.send(events)
+    _beat(hb, True, beats.summary_for(report) + (" (after a monitor gap)" if gap else ""))
     return 0 if report.clean else 1
 
 
 def cmd_alert_test(args) -> int:
     try:
         dispatcher = _dispatcher(args, "(test)")
-    except alerting.AlertError as exc:
+        hb = _heartbeat(args)
+    except (alerting.AlertError, beats.HeartbeatError) as exc:
         print(exc)
         return 2
-    if not dispatcher:
-        print("Choose at least one destination, e.g. --alert desktop")
+    if not dispatcher and not hb:
+        print("Choose at least one destination, e.g. --alert desktop, or --heartbeat")
         return 2
+    hb_failed = False
+    if hb:
+        try:
+            hb.ping(True, "test check-in from alert-test")
+            print("Heartbeat check-in sent. Your monitoring service should show it now.")
+        except beats.HeartbeatError as exc:
+            print(f"FAILED  heartbeat: {exc}")
+            hb_failed = True
+    if not dispatcher:
+        return 1 if hb_failed else 0
     failures = []
     dispatcher.warn = failures.append
     dispatcher.send([watching.Event("info", "alert-test", "If you can read this, alerts work.", time.time())])
@@ -322,7 +374,7 @@ def cmd_alert_test(args) -> int:
     ok = [s.name for s in dispatcher.sinks if not any(f.startswith(s.name + ":") for f in failures)]
     if ok:
         print(f"Sent a test alert to: {', '.join(ok)}")
-    return 1 if failures else 0
+    return 1 if failures or hb_failed else 0
 
 
 def cmd_update(args) -> int:
@@ -380,11 +432,18 @@ def cmd_watch(args) -> int:
     verifier = args._verifier
     try:
         dispatcher = _dispatcher(args, str(root))
-    except alerting.AlertError as exc:
+        hb = _heartbeat(args)
+    except (alerting.AlertError, beats.HeartbeatError) as exc:
         print(exc)
         return 2
 
+    def beat_later(ok: bool, summary: str) -> None:
+        # in the background, so a slow monitoring service never delays spotting changes
+        threading.Thread(target=_beat, args=(hb, ok, summary), daemon=True).start()
+
     def emit(event: watching.Event) -> None:
+        if hb and event.kind == "tamper":
+            beat_later(False, beats.summary_for(tamper=True))
         if dispatcher and event.kind != "info":
             dispatcher.add(event)              # the dispatcher drops anything below --alert-min
         stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(event.time))
@@ -417,9 +476,13 @@ def cmd_watch(args) -> int:
     if dispatcher and not args.json:
         print(f"Alerts: {', '.join(s.name for s in dispatcher.sinks)} (grouped every {dispatcher.window:g} s; "
               "critical ones sent at once)", flush=True)
+    if hb and not args.json:
+        print(f"Heartbeat: checking in after every full re-scan (every {args.rescan:g} s). Set your monitoring "
+              f"service's period to match.", flush=True)
     try:
         watching.run(watcher, guard, stop, use_watchdog=use_events, interval=args.interval,
-                     rescan_every=args.rescan)
+                     rescan_every=args.rescan,
+                     after_full=(lambda: beat_later(True, "watching, full re-scan done")) if hb else None)
     except KeyboardInterrupt:
         if not args.json:
             print("\nStopped watching.")
@@ -525,15 +588,20 @@ def cmd_schedule(args) -> int:
             loaded_env = scheduling.load_env_file(env_file, environ={})   # also checks its permissions
         else:
             loaded_env = {}
-        if args.alert:
-            alerting.sinks_from_env(args.alert, env={**os.environ, **loaded_env})   # fail now, not at 3 a.m.
-            secret_vars = [v for v in ("FIM_DISCORD_WEBHOOK", "FIM_SLACK_WEBHOOK", "FIM_WEBHOOK_URL", "FIM_SMTP_PASSWORD")
+        if args.heartbeat:
+            beats.urls_from_env({**os.environ, **loaded_env})                       # fail now, not at 3 a.m.
+        if args.alert or args.heartbeat:
+            if args.alert:
+                alerting.sinks_from_env(args.alert, env={**os.environ, **loaded_env})   # fail now, not at 3 a.m.
+            secret_vars = [v for v in ("FIM_DISCORD_WEBHOOK", "FIM_SLACK_WEBHOOK", "FIM_WEBHOOK_URL", "FIM_SMTP_PASSWORD",
+                                       beats.ENV_URL, beats.ENV_FAIL_URL)
                            if v in os.environ and v not in loaded_env]
             if secret_vars and not env_file:
                 print(f"Your alert settings ({', '.join(secret_vars)}) are only in this terminal; scheduled jobs "
                       "won't see them. Put them in an env file (chmod 600) and pass --env-file.")
                 return 2
-        run_args = scheduling.check_args(baseline, args.alert, env_file, verify, key)
+        run_args = scheduling.check_args(baseline, args.alert, env_file, verify, key, every=args.every,
+                                         heartbeat=args.heartbeat)
         if is_windows:
             task = scheduling.windows_task_args(amount, unit, run_args, workdir, log, baseline)
             print("Scheduled task (Windows Task Scheduler):")
@@ -553,7 +621,7 @@ def cmd_schedule(args) -> int:
             scheduling.install_cron(line, baseline)
         print(f"\nInstalled. Remove it any time with: fim schedule -b {baseline} --remove --install")
         return 0
-    except (scheduling.ScheduleError, alerting.AlertError) as exc:
+    except (scheduling.ScheduleError, alerting.AlertError, beats.HeartbeatError) as exc:
         print(exc)
         return 2
 
@@ -603,11 +671,15 @@ def main(argv: list[str] | None = None) -> int:
                        help="only alert at or above this severity: low, medium, high or critical (default low)")
         p.add_argument("--env-file", metavar="FILE",
                        help="load KEY=VALUE settings (webhook links, passwords) from a file only you can read")
+        p.add_argument("--heartbeat", action="store_true",
+                       help=f"check in with a monitoring service at ${beats.ENV_URL}, which alerts you if check-ins stop")
 
     p = sub.add_parser("check", help="compare the folder against the baseline")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.add_argument("--stamp", action="store_true", help="start the output with the date and time (for logs)")
     p.add_argument("--html", metavar="FILE", help="also write a self-contained HTML report you can open or attach")
+    p.add_argument("--expect-every", metavar="PERIOD",
+                   help="report a MONITOR GAP if the previous check was much longer ago than this (e.g. 1h)")
     alert_options(p)
     common(p)
     p.set_defaults(func=cmd_check)
