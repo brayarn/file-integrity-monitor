@@ -35,6 +35,7 @@ $ python -m fim check
    `.cache.php`, an `invoice.pdf.php`.
 10. **Several folders and files in one baseline,** plus ready-made profiles for Linux system files, Windows startup
     locations and WordPress.
+11. **JSON lines for Splunk, Elastic and other log platforms,** one line per change, in the Elastic Common Schema.
 
 ### The part most tutorials skip: protecting the baseline
 
@@ -294,6 +295,74 @@ update, review the changes and run `fim update`.
 that is itself a link is recorded as a link, not followed (on macOS, `/etc` is a link to `/private/etc`).
 Windows Registry Run keys aren't files, so they're out of reach.
 
+### Send changes to Splunk, Elastic or another log platform
+
+`--jsonl FILE` appends one JSON object per line for every change, plus a summary after every check (and a start and
+stop line for `watch`). The field names follow the Elastic Common Schema (ECS): Elastic understands them as-is,
+and Splunk, Sentinel and Graylog parse them without extra setup.
+
+```bash
+python -m fim check --jsonl /var/log/fim/fim.jsonl
+python -m fim watch --jsonl /var/log/fim/fim.jsonl
+python -m fim schedule --every 1h --jsonl /var/log/fim/fim.jsonl --install
+python -m fim watch --jsonl -        # to stdout (for containers and journald); the rest goes to stderr
+```
+
+One change looks like this (shortened):
+
+```json
+{"@timestamp":"2027-01-02T01:32:03.300Z","event":{"action":"modified","category":["file"],"type":["change"],
+ "severity":73,"module":"fim"},"file":{"path":"/srv/site/app.conf","hash":{"sha256":"1a2099..."},"size":10,
+ "mode":"0644","uid":"0"},"fim":{"severity":"high","previous":{"hash":{"sha256":"c45cf3..."},"size":11}},
+ "host":{"name":"web1"},"message":"[HIGH] modified app.conf (11 -> 10 bytes)"}
+```
+
+- `event.severity` uses the 0–100 scale of Elastic's detection rules: 21 low, 47 medium, 73 high, 99 critical
+- `file.hash.sha256` is the new content's fingerprint, ready to look up in threat intelligence;
+  `fim.previous` is the trusted state
+- Tamper warnings and monitor gaps are `event.kind: "alert"`. Each check ends with a `check-completed` record, so
+  your log platform can alert if those stop arriving: a second heartbeat, on your side
+
+**Elastic (Filebeat):**
+
+```yaml
+filebeat.inputs:
+  - type: filestream
+    id: fim
+    paths: [/var/log/fim/fim.jsonl]
+    parsers:
+      - ndjson:
+          target: ""
+          add_error_key: true
+```
+
+**Splunk (Universal Forwarder),** `inputs.conf` and `props.conf`:
+
+```ini
+[monitor:///var/log/fim/fim.jsonl]
+sourcetype = fim
+index = security
+
+[fim]
+INDEXED_EXTRACTIONS = json
+TIMESTAMP_FIELDS = @timestamp
+TIME_FORMAT = %Y-%m-%dT%H:%M:%S.%3N%Z
+```
+
+Then search for the serious ones, in Elastic with `event.module:fim and event.severity >= 73`, or in Splunk with
+`sourcetype=fim event.severity>=73`.
+
+**Security:**
+- **No forged log lines.** File names are chosen by attackers, and in a plain-text log a name containing a newline
+  plus a fake entry ("all clear") would forge its own line. Here every control character and all non-ASCII is
+  escaped, so one change is always exactly one line. The tests try exactly that attack
+- **Append-only, readable only by you, and never through a link:** a symlink planted at the log path, pointing at
+  a system file, is refused rather than written through
+- **No file contents:** diffs stay out of the log (use `--html` for those), so your log platform never holds secrets
+  from watched files
+- **Rotation-safe:** the file is reopened for every write, so `logrotate` can move it away at any time
+- **The log doesn't report itself** if it's kept inside a watched folder
+
 ### Big folders: parallel hashing and a progress bar
 
 Every file is fully hashed on every check. There's deliberately no "skip it if the size and timestamp look the
@@ -509,6 +578,7 @@ python -m fim update          # shows the changes and asks you to type 'yes'
 | `--heartbeat` | Check in with a monitoring service at `$FIM_HEARTBEAT_URL` (`check`, `watch`, `schedule`, `alert-test`) |
 | `check --expect-every 1h` | Report a MONITOR GAP if the previous check was much longer ago |
 | `check --stamp` | Start the output with the date and time |
+| `--jsonl FILE` | Append JSON lines for Splunk/Elastic (`check`, `watch`, `schedule`; `-` for stdout) |
 | `--jobs N`, `--no-progress` | Hash N files at once (1 to 64); hide the progress bar |
 | `-b FILE` | Use a baseline somewhere other than `./fim-baseline.json` |
 | `--key FILE`, or `FIM_KEY_FILE` | Use a key somewhere other than your user config folder |
@@ -545,6 +615,7 @@ file-integrity-monitor/
 │   ├── names.py       # hidden files, double extensions and other disguised names
 │   ├── profiles.py    # linux-system, windows-startup and wordpress
 │   ├── progress.py    # the progress bar (terminal only)
+│   ├── siem.py        # JSON lines in the Elastic Common Schema
 │   └── cli.py         # init / check / update
 ├── tests/
 │   ├── test_fim.py    # every change type, every tamper attempt
@@ -558,7 +629,8 @@ file-integrity-monitor/
 │   ├── test_heartbeat.py # check-ins, gaps, a deleted record, and URLs kept secret
 │   ├── test_names.py    # owner changes, disguised names, and escape codes in output
 │   ├── test_targets.py  # several targets, wildcards, signed target lists, profiles
-│   └── test_speed.py    # parallel = serial, same-size-and-time edits, the progress bar
+│   ├── test_speed.py    # parallel = serial, same-size-and-time edits, the progress bar
+│   └── test_siem.py     # ECS fields, forged-line attempts, planted links, rotation
 └── docs/BUILD_LOG.md  # step-by-step build notes
 ```
 

@@ -38,6 +38,8 @@ class Event:
     time: float = 0.0
     diff: list[str] | None = None
     severity: str = ""         # critical / high / medium / low
+    before: Entry | None = None    # the trusted state, for log records (hashes, sizes)
+    after: Entry | None = None     # what's there now
 
 
 class Watcher:
@@ -111,10 +113,12 @@ class Watcher:
                 diff = None
                 if c.kind == "modified" and self.differ and key in self.baseline:
                     diff = self.differ(key, self.baseline[key].sha256)
-                self.emit(Event(c.kind, c.path, c.detail, now, diff, c.severity))
+                self.emit(Event(c.kind, c.path, c.detail, now, diff, c.severity,
+                                before=self.baseline.get(key), after=current))
             self.reported[key] = signature
         else:
-            self.emit(Event("restored", key, "back to its trusted state", now, None, "low"))
+            self.emit(Event("restored", key, "back to its trusted state", now, None, "low",
+                            before=self.baseline.get(key), after=current))
             self.reported.pop(key, None)
 
     def check_paths(self, paths: Iterable[str | os.PathLike]) -> None:

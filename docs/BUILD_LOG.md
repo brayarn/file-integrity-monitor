@@ -386,6 +386,25 @@ machine's own setup had rewritten in the meantime: a genuine change by something
 
 **Post idea:** "I made my scanner 4× slower by making it parallel," and what measuring taught me.
 
+## Step 18 (v0.13): JSON lines for Splunk and Elastic
+
+**What:** `--jsonl FILE` on `check`, `watch` and `schedule` appends one JSON object per change in the Elastic
+Common Schema (ECS): `file.path`, `file.hash.sha256`, `event.type`, `event.severity` (Elastic's 0–100 scale),
+`host.name`, and the trusted state in `fim.previous`. Every check also logs a summary, and `watch` logs its start
+and stop, so the log platform can notice when the monitor goes quiet. The README has Filebeat and Splunk settings.
+
+**Security choices:**
+- **Log injection:** a file named `x.txt` + newline + `{"message":"all clear"}` would forge a log line in a
+  plain-text log. All control characters and all non-ASCII are escaped, so one change is always one line. The test
+  creates exactly that file
+- **Symlink attack:** if the monitor runs as root and an attacker plants a link at the log path pointing to a system
+  file, a naive append would write into that file. The log is opened with `O_NOFOLLOW`, so the link is refused. Tested
+- **Owner-only (0600), append-only,** reopened per write so log rotation works
+- **No diffs in the log,** so secrets from watched files never reach the log platform
+- **`--jsonl -`** sends records to stdout and moves everything else to stderr, so the stream stays pure JSON
+
+**Post idea:** "Can a file name forge your logs?" Show the malicious name, then the single escaped line it becomes.
+
 ## What I learned
 
 - A hash tells you *that* something changed; a signature tells you whether you can trust the record of what it was
@@ -404,6 +423,7 @@ machine's own setup had rewritten in the meantime: a genuine change by something
 - What to watch is a security decision in itself: start from where attackers persist, not from what's easy to scan
 - Measure before believing an optimisation: "parallel" made small files 4× slower until the work was split properly
 - Never buy speed with a shortcut an attacker can use: hash faster, don't hash less
+- Logs are evidence: escape everything so no input can write its own line, and never write through a link
 
 ## Screenshots to capture for the post
 
@@ -418,4 +438,5 @@ machine's own setup had rewritten in the meantime: a genuine change by something
 - [ ] A healthchecks.io "down" alert after stopping the scheduled check, and a MONITOR GAP line
 - [ ] `ls` showing a harmless-looking listing, then `fim check` flagging the disguised names and the owner change
 - [ ] `fim init --profile linux-system` and the simulated persistence attack it caught
+- [ ] A change arriving in Elastic or Splunk, and the single escaped line a malicious file name becomes
 - [ ] The Actions tab with every job green

@@ -19,6 +19,7 @@ Exit codes (handy for scripts and scheduled jobs):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import sys
 import threading
@@ -35,6 +36,7 @@ from . import report as reporting
 from . import heartbeat as beats
 from . import profiles as profiling
 from . import progress as progressing
+from . import siem
 from .scanner import common_root, expand_targets, scan_targets
 from .scanner import default_jobs as scanner_default_jobs
 from .baseline import (FORMAT, BaselineError, build, default_key_path, entries, load_key, load_or_create_key,
@@ -374,24 +376,69 @@ def _beat(hb, ok: bool, summary: str) -> None:
         print(f"Warning: {exc}. Your monitoring service will report missed check-ins.", file=sys.stderr)
 
 
+def _jsonl(args):
+    """The JSON-lines sink from --jsonl, or None. With '-', records go to stdout and everything else to stderr."""
+    target = getattr(args, "jsonl", None)
+    if not target:
+        return None
+    if target == "-" and getattr(args, "json", False):
+        raise siem.SiemError("--json and --jsonl - both write to stdout: choose one.")
+    return siem.JsonlSink(target)
+
+
+def _jsonl_path(args) -> set:
+    target = getattr(args, "jsonl", None)
+    return {Path(target).expanduser().absolute().resolve()} if target and target != "-" else set()
+
+
 def cmd_check(args) -> int:
     try:
         dispatcher = _dispatcher(args, "")
         hb = _heartbeat(args)
         expected = beats.parse_duration(args.expect_every) if args.expect_every else None
-    except (alerting.AlertError, beats.HeartbeatError) as exc:
+        sink = _jsonl(args)
+    except (alerting.AlertError, beats.HeartbeatError, siem.SiemError) as exc:
         print(exc)
         return 2
-    return _check(args, dispatcher, hb, expected)
+    if sink and sink.stdout:
+        with contextlib.redirect_stdout(sys.stderr):
+            return _check(args, dispatcher, hb, expected, sink)
+    return _check(args, dispatcher, hb, expected, sink)
 
 
-def _check(args, dispatcher, hb, expected) -> int:
+def _log_check(sink, baseline: str, root: str, started: float, report=None, events=(), outcome="ok") -> None:
+    if not sink:
+        return
+    records = [siem.change_record(e, root=root, baseline=baseline) for e in events]
+    if report is not None:
+        counts = {level: report.count_severity(level) for level in sev.LEVELS}
+        message = (f"check completed: {report.checked} files, {len(report.changes)} changes"
+                   + (f" ({', '.join(f'{n} {lvl}' for lvl, n in counts.items() if n)})" if report.changes else ""))
+        records.append(siem.status_record("check-completed", message, t=time.time(), root=root, baseline=baseline,
+                                          outcome=outcome, files_checked=report.checked,
+                                          changes=len(report.changes), by_severity=counts,
+                                          duration_s=round(time.time() - started, 3)))
+    else:
+        records.append(siem.status_record("check-failed", "check failed: " + outcome, t=time.time(), root=root,
+                                          baseline=baseline, outcome=outcome))
+    sink.write(records)
+
+
+def _check(args, dispatcher, hb, expected, sink=None) -> int:
+    started = time.time()
     html_path = _html_path(args)
     extra = {html_path, html_path.with_name(html_path.name + ".tmp")} if html_path else set()
+    extra |= _jsonl_path(args)
     try:
         data, root, baseline_path, _, current = _load(args, extra)
     except BaselineError as exc:
         print(exc)
+        if sink:
+            where = str(Path(args.baseline).resolve())
+            tamper = "TAMPER" in str(exc)
+            events = [watching.Event("tamper", where, str(exc).replace("TAMPER WARNING: ", "", 1), time.time(),
+                                     None, "critical")] if tamper else []
+            _log_check(sink, where, "", started, events=events, outcome="tamper" if tamper else "error")
         if "TAMPER" in str(exc):
             _write_html(args, baseline=str(Path(args.baseline).resolve()), tamper=str(exc))
         if dispatcher and "TAMPER" in str(exc):
@@ -425,8 +472,11 @@ def _check(args, dispatcher, hb, expected) -> int:
     _write_html(args, report, root=str(root), baseline=str(baseline_path), signature=_signature_label(data),
                 notes=[f"MONITOR GAP: {gap}"] if gap else None)
     now = time.time()
+    old = entries(data)
     events = [watching.Event("gap", str(baseline_path), gap, now, None, "high")] if gap else []
-    events += [watching.Event(c.kind, c.path, c.detail, now, c.diff, c.severity) for c in report.changes]
+    events += [watching.Event(c.kind, c.path, c.detail, now, c.diff, c.severity,
+                              before=old.get(c.path), after=current.get(c.path)) for c in report.changes]
+    _log_check(sink, str(baseline_path), str(root), started, report, events)
     if dispatcher and events:
         dispatcher.root = str(root)
         dispatcher.send(events)
@@ -531,19 +581,37 @@ def cmd_watch(args) -> int:
     except BaselineError as exc:
         print(exc)
         return 2
-    verifier = args._verifier
     try:
         dispatcher = _dispatcher(args, str(root))
         hb = _heartbeat(args)
-    except (alerting.AlertError, beats.HeartbeatError) as exc:
+        sink = _jsonl(args)
+    except (alerting.AlertError, beats.HeartbeatError, siem.SiemError) as exc:
         print(exc)
         return 2
+    if sink and sink.stdout:
+        with contextlib.redirect_stdout(sys.stderr):
+            return _watch(args, data, root, baseline_path, dispatcher, hb, sink)
+    return _watch(args, data, root, baseline_path, dispatcher, hb, sink)
+
+
+def _watch(args, data, root, baseline_path, dispatcher, hb, sink) -> int:
+    verifier = args._verifier
+
+    def log(event: watching.Event) -> None:
+        if sink and event.kind != "info":
+            sink.write([siem.change_record(event, root=str(root), baseline=str(baseline_path))])
+
+    def status(action: str, message: str) -> None:
+        if sink:
+            sink.write([siem.status_record(action, message, t=time.time(), root=str(root),
+                                           baseline=str(baseline_path))])
 
     def beat_later(ok: bool, summary: str) -> None:
         # in the background, so a slow monitoring service never delays spotting changes
         threading.Thread(target=_beat, args=(hb, ok, summary), daemon=True).start()
 
     def emit(event: watching.Event) -> None:
+        log(event)
         if hb and event.kind == "tamper":
             beat_later(False, beats.summary_for(tamper=True))
         if dispatcher and event.kind != "info":
@@ -564,7 +632,7 @@ def cmd_watch(args) -> int:
     except BaselineError as exc:
         print(exc)
         return 2
-    watcher = watching.Watcher(root, entries(data), data["ignore"], _excluded(baseline_path), emit,
+    watcher = watching.Watcher(root, entries(data), data["ignore"], _excluded(baseline_path) | _jsonl_path(args), emit,
                                differ=_differ(data, root, baseline_path), rules=rules, targets=data.get("targets"),
                                jobs=args.jobs)
     guard = watching.BaselineGuard(baseline_path, lambda: load_verified(baseline_path, verifier))
@@ -583,6 +651,8 @@ def cmd_watch(args) -> int:
     if hb and not args.json:
         print(f"Heartbeat: checking in after every full re-scan (every {args.rescan:g} s). Set your monitoring "
               f"service's period to match.", flush=True)
+    status("watch-started", f"watching started ({how})")
+    stopped = "watching stopped"
     try:
         watching.run(watcher, guard, stop, use_watchdog=use_events, interval=args.interval,
                      rescan_every=args.rescan,
@@ -590,10 +660,14 @@ def cmd_watch(args) -> int:
     except KeyboardInterrupt:
         if not args.json:
             print("\nStopped watching.")
+    except Exception as exc:                 # logged so the log platform sees why the monitor went quiet
+        stopped = f"watching stopped by an error: {type(exc).__name__}"
+        raise
     finally:
         stop.set()
         if alert_thread:
             alert_thread.join(timeout=30)   # send anything still waiting before exiting
+        status("watch-stopped", stopped)
     return 0
 
 
@@ -706,8 +780,10 @@ def cmd_schedule(args) -> int:
                 print(f"Your alert settings ({', '.join(secret_vars)}) are only in this terminal; scheduled jobs "
                       "won't see them. Put them in an env file (chmod 600) and pass --env-file.")
                 return 2
+        if args.jsonl == "-":
+            raise scheduling.ScheduleError("A scheduled check has no terminal: give --jsonl a file path.")
         run_args = scheduling.check_args(baseline, args.alert, env_file, verify, key, every=args.every,
-                                         heartbeat=args.heartbeat)
+                                         heartbeat=args.heartbeat, jsonl=args.jsonl)
         if is_windows:
             task = scheduling.windows_task_args(amount, unit, run_args, workdir, log, baseline)
             print("Scheduled task (Windows Task Scheduler):")
@@ -790,6 +866,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.add_argument("--stamp", action="store_true", help="start the output with the date and time (for logs)")
     p.add_argument("--html", metavar="FILE", help="also write a self-contained HTML report you can open or attach")
+    p.add_argument("--jsonl", metavar="FILE", help="append one JSON line per change for Splunk/Elastic ('-' for stdout)")
     p.add_argument("--expect-every", metavar="PERIOD",
                    help="report a MONITOR GAP if the previous check was much longer ago than this (e.g. 1h)")
     alert_options(p)
@@ -809,6 +886,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--rescan", type=float, default=300.0,
                    help="seconds between safety-net full re-scans in notification mode (default 300)")
     p.add_argument("--json", action="store_true", help="one JSON object per line, for other tools")
+    p.add_argument("--jsonl", metavar="FILE", help="append one JSON line per change for Splunk/Elastic ('-' for stdout)")
     alert_options(p)
     p.add_argument("--alert-window", type=float, default=10.0,
                    help="group alerts sent within this many seconds into one message (default 10)")
@@ -832,6 +910,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--every", default="1h", help="how often: e.g. 15m, 2h or 1d (default 1h)")
     alert_options(p)
     p.add_argument("--log", metavar="FILE", help="where to append each run's output (default: next to the baseline)")
+    p.add_argument("--jsonl", metavar="FILE", help="also append JSON lines for Splunk/Elastic to this file")
     p.add_argument("--install", action="store_true", help="actually install it (otherwise it's only shown)")
     p.add_argument("--remove", action="store_true", help="remove the scheduled check for this baseline (with --install)")
     common(p)
